@@ -5,7 +5,9 @@ import { internal } from "../_generated/api";
 import {
   setBatchPacingSleepForTests,
   setBatchTransportForTests,
+  setInvocationBudgetForTests,
 } from "../broadcast/batchRunner";
+import { PRO_LAUNCH_PHYSICAL_ADDRESS } from "../broadcast/proLaunchEmailContent";
 import type {
   BroadcastBatchMessage,
   BroadcastBatchSendOptions,
@@ -21,7 +23,7 @@ const modules = import.meta.glob([
   "!../__tests__/**",
 ]);
 
-const PHYSICAL_ADDRESS = "WorldMonitor Inc., 548 Market St, San Francisco, CA 94104";
+const PHYSICAL_ADDRESS = PRO_LAUNCH_PHYSICAL_ADDRESS;
 const HTML_TEMPLATE = `<p>Big update!</p><p><a href="{{UNSUBSCRIBE_URL}}">Unsubscribe</a></p><p>${PHYSICAL_ADDRESS}</p>`;
 const TEXT_TEMPLATE = `Big update!\nUnsubscribe: {{UNSUBSCRIBE_URL}}\n${PHYSICAL_ADDRESS}`;
 
@@ -307,7 +309,18 @@ describe("batchBroadcastRunner", () => {
     ]);
     expect(state.suppressions).toHaveLength(1);
     expect(state.suppressions[0]?.normalizedEmail).toBe("poison@realdomain.com");
-    expect(state.suppressions[0]?.reason).toBe("bounce");
+    expect(state.suppressions[0]?.reason).toBe("unsubscribe");
+    expect(state.suppressions[0]?.source).toContain("batch-422-bisect:");
+    const blockedTransactional = await t.query(internal.emailSuppressions.isEmailSuppressed, {
+      email: "poison@realdomain.com",
+      purpose: "transactional",
+    });
+    const blockedMarketing = await t.query(internal.emailSuppressions.isEmailSuppressed, {
+      email: "poison@realdomain.com",
+      purpose: "marketing",
+    });
+    expect(blockedTransactional).toBe(false);
+    expect(blockedMarketing).toBe(true);
   });
 
   it("aborts mid-wave when bounce rate exceeds 4% on broadcastEvents kill gate", async () => {
@@ -325,11 +338,11 @@ describe("batchBroadcastRunner", () => {
           registeredAt: now,
         });
       }
-      // Seed 100 delivered and 5 bounced (5% > 4% threshold) under wave_kill_1
+      // Seed 100 delivered and 5 bounced (5% > 4% threshold) under batch_wave:wave_kill_1
       for (let i = 0; i < 100; i++) {
         await ctx.db.insert("broadcastEvents", {
           webhookEventId: `del_${i}`,
-          broadcastId: "wave_kill_1",
+          broadcastId: "batch_wave:wave_kill_1",
           eventType: "email.delivered",
           occurredAt: now,
         });
@@ -337,7 +350,7 @@ describe("batchBroadcastRunner", () => {
       for (let i = 0; i < 5; i++) {
         await ctx.db.insert("broadcastEvents", {
           webhookEventId: `bnc_${i}`,
-          broadcastId: "wave_kill_1",
+          broadcastId: "batch_wave:wave_kill_1",
           eventType: "email.bounced",
           occurredAt: now,
         });
@@ -746,15 +759,15 @@ describe("batchBroadcastRunner", () => {
           registeredAt: now,
         });
       }
-      // Canonical waveId for "wave.1.0" is "wave_1_0", with 0 deliveries and 2 bounces.
+      // Canonical waveId for "wave.1.0" is "wave_1_0", namespaced as "batch_wave:wave_1_0".
       await ctx.db.insert("broadcastEvents", {
-        broadcastId: "wave_1_0",
+        broadcastId: "batch_wave:wave_1_0",
         eventType: "email.bounced",
         occurredAt: now,
         webhookEventId: "evt_zero_deliv_b1",
       });
       await ctx.db.insert("broadcastEvents", {
-        broadcastId: "wave_1_0",
+        broadcastId: "batch_wave:wave_1_0",
         eventType: "email.bounced",
         occurredAt: now + 1,
         webhookEventId: "evt_zero_deliv_b2",
@@ -900,7 +913,7 @@ describe("batchBroadcastRunner", () => {
       }
       // 1 early bounce with 0 delivered out of 30 already sent => 1/30 = 3.33% < 4%.
       await ctx.db.insert("broadcastEvents", {
-        broadcastId: "wave_early_bounce_ok",
+        broadcastId: "batch_wave:wave_early_bounce_ok",
         eventType: "email.bounced",
         occurredAt: now,
         webhookEventId: "evt_early_b1",
@@ -1352,14 +1365,14 @@ describe("batchBroadcastRunner", () => {
       // but bounded 1/max(10, 30, 1) = 3.33% < 4% must allow completion.
       for (let i = 0; i < 10; i++) {
         await ctx.db.insert("broadcastEvents", {
-          broadcastId: "wave_denom_ok",
+          broadcastId: "batch_wave:wave_denom_ok",
           eventType: "email.delivered",
           occurredAt: now,
           webhookEventId: `del_denom_${i}`,
         });
       }
       await ctx.db.insert("broadcastEvents", {
-        broadcastId: "wave_denom_ok",
+        broadcastId: "batch_wave:wave_denom_ok",
         eventType: "email.bounced",
         occurredAt: now,
         webhookEventId: "bnc_denom_0",
@@ -1390,14 +1403,14 @@ describe("batchBroadcastRunner", () => {
       const now = Date.now();
       for (let i = 0; i < 100; i++) {
         await ctx.db.insert("broadcastEvents", {
-          broadcastId: "wave_complaint_kill",
+          broadcastId: "batch_wave:wave_complaint_kill",
           eventType: "email.delivered",
           occurredAt: now,
           webhookEventId: `del_cmp_${i}`,
         });
       }
       await ctx.db.insert("broadcastEvents", {
-        broadcastId: "wave_complaint_kill",
+        broadcastId: "batch_wave:wave_complaint_kill",
         eventType: "email.complained",
         occurredAt: now,
         webhookEventId: "cmp_1",
@@ -1566,6 +1579,8 @@ describe("batchBroadcastRunner", () => {
       t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
         runId,
         dryRun: false,
+        expectedChunkIndex: 0,
+        expectedIdempotencyKey: `wm-batch:${runId}:0`,
         reconciledChunkResolution: {
           sentEmails: ["p2@realdomain.com"],
           notSentEmails: [],
@@ -1577,6 +1592,8 @@ describe("batchBroadcastRunner", () => {
     const resumed = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
       runId,
       dryRun: false,
+      expectedChunkIndex: 0,
+      expectedIdempotencyKey: `wm-batch:${runId}:0`,
       reconciledChunkResolution: {
         sentEmails: ["p2@realdomain.com"],
         notSentEmails: ["p3@realdomain.com"],
@@ -1902,14 +1919,14 @@ describe("batchBroadcastRunner", () => {
       // Seed 100 delivered and 1 complaint (1.0% > 0.08% threshold) before resume.
       for (let i = 0; i < 100; i++) {
         await ctx.db.insert("broadcastEvents", {
-          broadcastId: "wave_reconciled_kg",
+          broadcastId: "batch_wave:wave_reconciled_kg",
           eventType: "email.delivered",
           occurredAt: now,
           webhookEventId: `del_rec_${i}`,
         });
       }
       await ctx.db.insert("broadcastEvents", {
-        broadcastId: "wave_reconciled_kg",
+        broadcastId: "batch_wave:wave_reconciled_kg",
         eventType: "email.complained",
         occurredAt: now,
         webhookEventId: "cmp_rec_1",
@@ -1919,6 +1936,8 @@ describe("batchBroadcastRunner", () => {
     const resumed = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
       runId,
       dryRun: false,
+      expectedChunkIndex: 0,
+      expectedIdempotencyKey: `wm-batch:${runId}:0`,
       reconciledChunkResolution: "already_sent",
     });
 
@@ -2002,5 +2021,1844 @@ describe("batchBroadcastRunner", () => {
     // Must still skip auto-suppressing the 5 rejected recipients when breaker trips.
     const suppressions = await t.run(async (ctx) => ctx.db.query("emailSuppressions").collect());
     expect(suppressions).toHaveLength(0);
+  });
+
+  it("blocks replacement waves when a kill gate trips on an already-dispatched pending chunk until reconciled", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    const runId = "batch-killed-dispatched-chunk";
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      const reg1 = await ctx.db.insert("registrations", {
+        email: "dispatched-before-kill@realdomain.com",
+        normalizedEmail: "dispatched-before-kill@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      await ctx.db.insert("registrations", {
+        email: "fresh-for-replacement@realdomain.com",
+        normalizedEmail: "fresh-for-replacement@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "killed_dispatched_campaign",
+        waveId: "wave_killed_dispatched_1",
+        source: "registrations",
+        status: "failed",
+        stopRequested: false,
+        from: "WorldMonitor <news@mail.worldmonitor.app>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Killed Dispatched Test",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 1,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 1,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 2,
+        sourceExhausted: false,
+        sentCount: 1,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 1,
+        lastKillGateCheckedChunk: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      // Chunk 1 was already dispatched before the previous invocation failed, and
+      // chunk 1's overdue kill-gate checkpoint (milestone 1) was never checked.
+      await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 1,
+        idempotencyKey: `wm-batch:${runId}:1`,
+        status: "pending",
+        dispatchedAt: now,
+        recipients: [
+          {
+            normalizedEmail: "dispatched-before-kill@realdomain.com",
+            targetType: "registration",
+            targetId: reg1,
+          },
+        ],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now,
+      });
+      for (let i = 0; i < 100; i++) {
+        await ctx.db.insert("broadcastEvents", {
+          broadcastId: "batch_wave:wave_killed_dispatched_1",
+          eventType: "email.delivered",
+          occurredAt: now,
+          webhookEventId: `del_kd_${i}`,
+        });
+      }
+      await ctx.db.insert("broadcastEvents", {
+        broadcastId: "batch_wave:wave_killed_dispatched_1",
+        eventType: "email.complained",
+        occurredAt: now,
+        webhookEventId: "cmp_kd_1",
+      });
+    });
+
+    // Resume trips the overdue kill gate BEFORE replaying chunk 1.
+    const resumed = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+    });
+    expect(resumed.dryRun).toBe(false);
+    if (!resumed.dryRun) {
+      expect(resumed.status).toBe("killed");
+    }
+    expect(calls).toHaveLength(0);
+
+    const status = await t.query(internal.broadcast.batchRunner.getBatchBroadcastStatus, {
+      runId,
+    });
+    expect(status?.status).toBe("killed");
+    expect(status?.needsReconciliation).toBe(true);
+    expect(status?.failedChunk?.chunkIndex).toBe(1);
+
+    // Starting a replacement wave for the same campaign must be blocked until reconciled.
+    await expect(
+      t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+        campaignId: "killed_dispatched_campaign",
+        waveId: "wave_killed_dispatched_2",
+        source: "registrations",
+        subject: "Replacement Wave",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        dryRun: false,
+      }),
+    ).rejects.toThrow(/unreconciled killed run/);
+
+    // Reconcile the killed run's dispatched chunk as already_sent: stamps recipient
+    // and keeps the killed run permanently stopped without sending anything.
+    const reconciled = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+      expectedChunkIndex: 1,
+      expectedIdempotencyKey: `wm-batch:${runId}:1`,
+      reconciledChunkResolution: "already_sent",
+    });
+    expect(reconciled.dryRun).toBe(false);
+    if (!reconciled.dryRun) {
+      expect(reconciled.resumed).toBe(false);
+      if (!reconciled.resumed) {
+        expect(reconciled.reason).toContain("killed_reconciled");
+      }
+    }
+    expect(calls).toHaveLength(0);
+
+    // Replacement wave can now run and skips the already-sent recipient cleanly.
+    const replacement = await t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+      campaignId: "killed_dispatched_campaign",
+      waveId: "wave_killed_dispatched_2",
+      source: "registrations",
+      subject: "Replacement Wave",
+      htmlTemplate: HTML_TEMPLATE,
+      textTemplate: TEXT_TEMPLATE,
+      physicalAddress: PHYSICAL_ADDRESS,
+      dryRun: false,
+    });
+    expect(replacement.dryRun).toBe(false);
+    if (!replacement.dryRun) {
+      expect(replacement.status).toBe("completed");
+    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.messages.map((m) => m.to)).toEqual([
+      "fresh-for-replacement@realdomain.com",
+    ]);
+  });
+
+  it("strips deleting recipients in reconcileFailedChunk('not_sent') before moving chunk from failed to pending", async () => {
+    const t = convexTest(schema, modules);
+    const runId = "batch-reconcile-strips-deleting";
+    const chunkId = await t.run(async (ctx) => {
+      const now = Date.now();
+      const regKeep = await ctx.db.insert("registrations", {
+        email: "keep-rec@realdomain.com",
+        normalizedEmail: "keep-rec@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      const regDel = await ctx.db.insert("registrations", {
+        email: "erasing-rec@realdomain.com",
+        normalizedEmail: "erasing-rec@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      await ctx.db.insert("accountDeletions", {
+        userId: "user_erasing_rec",
+        userIdHash: "hash_erasing_rec",
+        verifiedEmail: "erasing-rec@realdomain.com",
+        source: "self",
+        status: "pending",
+        step: "email_keyed",
+        startedAt: now,
+        updatedAt: now,
+      });
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "rec_strip_campaign",
+        waveId: "wave_rec_strip",
+        source: "registrations",
+        status: "failed",
+        needsReconciliation: true,
+        stopRequested: false,
+        from: "WorldMonitor <news@mail.worldmonitor.app>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Reconcile Strip",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 10,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 10,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 1,
+        sourceExhausted: true,
+        sentCount: 0,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      return await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 0,
+        idempotencyKey: `wm-batch:${runId}:0`,
+        status: "failed",
+        dispatchedAt: now,
+        recipients: [
+          { normalizedEmail: "keep-rec@realdomain.com", targetType: "registration", targetId: regKeep },
+          { normalizedEmail: "erasing-rec@realdomain.com", targetType: "registration", targetId: regDel },
+        ],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now,
+      });
+    });
+
+    const prep = await t.mutation(internal.broadcast.batchRunner._prepareResumeRun, {
+      runId,
+      leaseId: "lease-rec-strip",
+      expectedChunkIndex: 0,
+      expectedIdempotencyKey: `wm-batch:${runId}:0`,
+      reconciledChunkResolution: "not_sent",
+    });
+    expect(prep).toEqual({ resumable: true });
+
+    // Even if an operator immediately stops the run before loading the chunk,
+    // the deleting user's email must already be stripped from the moved pending chunk.
+    const chunkAfter = await t.run(async (ctx) => ctx.db.get(chunkId));
+    expect(chunkAfter?.status).toBe("pending");
+    expect(chunkAfter?.recipients.map((r) => r.normalizedEmail)).toEqual([
+      "keep-rec@realdomain.com",
+    ]);
+  });
+
+  it("detects when a user's email changed after chunk preparation and skips or requires reconciliation", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    const runId = "batch-email-changed";
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      await ctx.db.insert("users", {
+        userId: "user_changed_email",
+        email: "new-address@realdomain.com",
+        normalizedEmail: "new-address@realdomain.com",
+        firstSeenAt: now,
+        lastSeenAt: now,
+      });
+      await ctx.db.insert("users", {
+        userId: "user_unchanged_email",
+        email: "same@realdomain.com",
+        normalizedEmail: "same@realdomain.com",
+        firstSeenAt: now,
+        lastSeenAt: now,
+      });
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "email_change_campaign",
+        waveId: "wave_email_change",
+        source: "users",
+        status: "stopped",
+        stopRequested: false,
+        from: "WorldMonitor <news@mail.worldmonitor.app>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Email Change Test",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 10,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 10,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 1,
+        sourceExhausted: true,
+        sentCount: 0,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 0,
+        idempotencyKey: `wm-batch:${runId}:0`,
+        status: "pending",
+        recipients: [
+          {
+            normalizedEmail: "old-address@realdomain.com",
+            targetType: "user",
+            targetId: "user_changed_email",
+          },
+          {
+            normalizedEmail: "same@realdomain.com",
+            targetType: "user",
+            targetId: "user_unchanged_email",
+          },
+        ],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now,
+      });
+    });
+
+    const resumed = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+    });
+    expect(resumed.dryRun).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.messages.map((m) => m.to)).toEqual(["same@realdomain.com"]);
+  });
+
+  it("applies dry-run maxRecipients cap after deduplicating duplicate source emails", async () => {
+    const t = convexTest(schema, modules);
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      for (const email of [
+        "dup-a@realdomain.com",
+        "dup-a@realdomain.com",
+        "unique-b@realdomain.com",
+        "trailing-bad@example.com",
+      ]) {
+        await ctx.db.insert("registrations", {
+          email,
+          normalizedEmail: email,
+          source: "waitlist",
+          registeredAt: now,
+        });
+      }
+    });
+
+    const dry = await t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+      campaignId: "dedup_cap_campaign",
+      waveId: "wave_dedup_cap",
+      source: "registrations",
+      subject: "Dedup Cap",
+      htmlTemplate: HTML_TEMPLATE,
+      textTemplate: TEXT_TEMPLATE,
+      physicalAddress: PHYSICAL_ADDRESS,
+      maxRecipients: 2,
+    });
+
+    expect(dry.dryRun).toBe(true);
+    if (!dry.dryRun) throw new Error("expected dryRun");
+    expect(dry.eligibleCount).toBe(2);
+    expect(dry.skippedDuplicateCount).toBe(1);
+    expect(dry.skippedInvalidCount).toBe(0);
+  });
+
+  it("allows explicit reconciledChunkResolution on a failed run with a dispatched pending chunk", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    const runId = "batch-explicit-pending-reconcile";
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      const reg = await ctx.db.insert("registrations", {
+        email: "pending-reconcile@realdomain.com",
+        normalizedEmail: "pending-reconcile@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "explicit_pending_campaign",
+        waveId: "wave_explicit_pending",
+        source: "registrations",
+        status: "failed",
+        stopRequested: false,
+        from: "WorldMonitor <news@mail.worldmonitor.app>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Explicit Pending Reconcile",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 10,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 10,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 1,
+        sourceExhausted: true,
+        sentCount: 0,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 0,
+        idempotencyKey: `wm-batch:${runId}:0`,
+        status: "pending",
+        dispatchedAt: now,
+        recipients: [
+          {
+            normalizedEmail: "pending-reconcile@realdomain.com",
+            targetType: "registration",
+            targetId: reg,
+          },
+        ],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now,
+      });
+    });
+
+    const resumed = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+      expectedChunkIndex: 0,
+      expectedIdempotencyKey: `wm-batch:${runId}:0`,
+      reconciledChunkResolution: "not_sent",
+    });
+    expect(resumed.dryRun).toBe(false);
+    if (!resumed.dryRun) {
+      expect(resumed.status).toBe("completed");
+    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.options.idempotencyKey).toBe(`wm-batch:${runId}:0:r1`);
+  });
+
+  it("isolates batch wave kill-gate metrics from legacy Resend broadcast_id collisions", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      for (let i = 0; i < 4; i++) {
+        await ctx.db.insert("registrations", {
+          email: `iso${i}@realdomain.com`,
+          normalizedEmail: `iso${i}@realdomain.com`,
+          source: "waitlist",
+          registeredAt: now,
+        });
+      }
+      // Legacy Resend broadcast has the exact same raw ID as our batch waveId,
+      // with a 100% complaint rate — must NOT trip the batch wave's kill gate.
+      await ctx.db.insert("broadcastEvents", {
+        broadcastId: "legacy_shared_id",
+        eventType: "email.complained",
+        occurredAt: now,
+        webhookEventId: "evt_legacy_comp",
+      });
+    });
+
+    const res = await t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+      campaignId: "iso_namespace_campaign",
+      waveId: "legacy_shared_id",
+      source: "registrations",
+      subject: "Namespace Isolation",
+      htmlTemplate: HTML_TEMPLATE,
+      textTemplate: TEXT_TEMPLATE,
+      physicalAddress: PHYSICAL_ADDRESS,
+      chunkSize: 2,
+      killGateCheckIntervalChunks: 1,
+      dryRun: false,
+    });
+
+    expect(res.dryRun).toBe(false);
+    if (!res.dryRun) {
+      expect(res.status).toBe("completed");
+    }
+    expect(calls).toHaveLength(2);
+  });
+
+  it("allows settling and stopping a failed run with settleOnly without resending its stored payload", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    const runId = "batch-settle-only-bad-from";
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      const reg = await ctx.db.insert("registrations", {
+        email: "settle-me@realdomain.com",
+        normalizedEmail: "settle-me@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "settle_only_campaign",
+        waveId: "wave_settle_only_1",
+        source: "registrations",
+        status: "failed",
+        stopRequested: false,
+        from: "Invalid Bad From <bad@unverified.invalid>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Bad From Run",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 10,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 10,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 1,
+        sourceExhausted: true,
+        sentCount: 0,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 0,
+        idempotencyKey: `wm-batch:${runId}:0`,
+        status: "pending",
+        dispatchedAt: now,
+        recipients: [
+          {
+            normalizedEmail: "settle-me@realdomain.com",
+            targetType: "registration",
+            targetId: reg,
+          },
+        ],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now,
+      });
+    });
+
+    const settled = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+      expectedChunkIndex: 0,
+      expectedIdempotencyKey: `wm-batch:${runId}:0`,
+      reconciledChunkResolution: "not_sent",
+      settleOnly: true,
+    });
+    expect(settled.dryRun).toBe(false);
+    if (!settled.dryRun) {
+      expect(settled.resumed).toBe(false);
+      expect(settled.status).toBe("stopped");
+      if (!settled.resumed) {
+        expect(settled.reason).toBe("settled_stopped");
+      }
+    }
+    expect(calls).toHaveLength(0);
+
+    // Replacement wave with corrected sender can now run and deliver the recipient.
+    const replacement = await t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+      campaignId: "settle_only_campaign",
+      waveId: "wave_settle_only_2",
+      source: "registrations",
+      subject: "Corrected Run",
+      htmlTemplate: HTML_TEMPLATE,
+      textTemplate: TEXT_TEMPLATE,
+      physicalAddress: PHYSICAL_ADDRESS,
+      dryRun: false,
+    });
+    expect(replacement.dryRun).toBe(false);
+    if (!replacement.dryRun) {
+      expect(replacement.status).toBe("completed");
+    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.messages.map((m) => m.to)).toEqual(["settle-me@realdomain.com"]);
+  });
+
+  it("retains changed-email recipients on already-dispatched chunks until reconciliation while scrubbing deleting accounts", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    const runId = "batch-dispatched-email-changed";
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      await ctx.db.insert("users", {
+        userId: "user_changed_after_dispatch",
+        email: "updated@realdomain.com",
+        normalizedEmail: "updated@realdomain.com",
+        firstSeenAt: now,
+        lastSeenAt: now,
+      });
+      await ctx.db.insert("users", {
+        userId: "user_deleting_after_dispatch",
+        email: "deleting@realdomain.com",
+        normalizedEmail: "deleting@realdomain.com",
+        firstSeenAt: now,
+        lastSeenAt: now,
+      });
+      await ctx.db.insert("accountDeletions", {
+        userId: "user_deleting_after_dispatch",
+        userIdHash: "hash_del_disp",
+        verifiedEmail: "deleting@realdomain.com",
+        source: "self",
+        status: "pending",
+        step: "follows",
+        startedAt: now,
+        updatedAt: now,
+      });
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "dispatched_email_change_campaign",
+        waveId: "wave_dispatched_email_change",
+        source: "users",
+        status: "failed",
+        stopRequested: false,
+        from: "WorldMonitor <news@mail.worldmonitor.app>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Dispatched Email Change",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 10,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 10,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 1,
+        sourceExhausted: true,
+        sentCount: 0,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 0,
+        idempotencyKey: `wm-batch:${runId}:0`,
+        status: "pending",
+        dispatchedAt: now,
+        recipients: [
+          {
+            normalizedEmail: "old-before-change@realdomain.com",
+            targetType: "user",
+            targetId: "user_changed_after_dispatch",
+          },
+          {
+            normalizedEmail: "deleting@realdomain.com",
+            targetType: "user",
+            targetId: "user_deleting_after_dispatch",
+          },
+        ],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now,
+      });
+    });
+
+    const halted = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+    });
+    expect(halted.dryRun).toBe(false);
+    if (!halted.dryRun) {
+      expect(halted.status).toBe("failed");
+    }
+    expect(calls).toHaveLength(0);
+
+    // Failed chunk retains the changed-email recipient for reconciliation, while
+    // scrubbing the actively deleting account.
+    const failedChunk = await t.run(async (ctx) =>
+      ctx.db
+        .query("batchBroadcastChunks")
+        .withIndex("by_runId_status", (q) => q.eq("runId", runId).eq("status", "failed"))
+        .first(),
+    );
+    expect(failedChunk?.recipients.map((r) => r.normalizedEmail)).toEqual([
+      "old-before-change@realdomain.com",
+    ]);
+
+    const reconciled = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+      expectedChunkIndex: 0,
+      expectedIdempotencyKey: `wm-batch:${runId}:0`,
+      reconciledChunkResolution: "already_sent",
+    });
+    expect(reconciled.dryRun).toBe(false);
+    if (!reconciled.dryRun) {
+      expect(reconciled.status).toBe("completed");
+    }
+    const stamps = await t.run(async (ctx) => ctx.db.query("batchBroadcastStamps").collect());
+    expect(stamps.map((s) => s.normalizedEmail)).toEqual(["old-before-change@realdomain.com"]);
+  });
+
+  it("halts for reconciliation when an unrecorded dispatched chunk makes the pre-send kill gate ambiguous, then passes on already_sent and kills on not_sent", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    const seedAmbiguousRun = async (runId: string, waveId: string, campaignId: string) => {
+      await t.run(async (ctx) => {
+        const now = Date.now();
+        const recipients: Array<{
+          normalizedEmail: string;
+          targetType: "registration";
+          targetId: string;
+        }> = [];
+        for (let i = 0; i < 100; i++) {
+          const email = `disp-${waveId}-${i}@realdomain.com`;
+          const id = await ctx.db.insert("registrations", {
+            email,
+            normalizedEmail: email,
+            source: "waitlist",
+            registeredAt: now,
+          });
+          recipients.push({ normalizedEmail: email, targetType: "registration", targetId: id });
+        }
+        // Extra unsent recipient so another chunk remains after reconciling chunk 2 as already_sent.
+        await ctx.db.insert("registrations", {
+          email: `tail-${waveId}@realdomain.com`,
+          normalizedEmail: `tail-${waveId}@realdomain.com`,
+          source: "waitlist",
+          registeredAt: now,
+        });
+        await ctx.db.insert("batchBroadcastRuns", {
+          runId,
+          campaignId,
+          waveId,
+          source: "registrations",
+          status: "failed",
+          stopRequested: false,
+          from: "WorldMonitor <news@mail.worldmonitor.app>",
+          replyTo: "support@worldmonitor.app",
+          subject: "Presend Denom Test",
+          htmlTemplate: HTML_TEMPLATE,
+          textTemplate: TEXT_TEMPLATE,
+          physicalAddress: PHYSICAL_ADDRESS,
+          chunkSize: 100,
+          pacingMs: 400,
+          killGateCheckIntervalChunks: 1,
+          bounceKillThreshold: 0.04,
+          complaintKillThreshold: 0.0008,
+          nextChunkIndex: 3,
+          sourceExhausted: false,
+          sentCount: 200,
+          skippedInvalidCount: 0,
+          skippedSuppressedCount: 0,
+          skippedDeletingCount: 0,
+          skippedDuplicateCount: 0,
+          rejectedCount: 0,
+          chunksProcessed: 2,
+          lastKillGateCheckedChunk: 1,
+          createdAt: now,
+          updatedAt: now,
+        });
+        await ctx.db.insert("batchBroadcastChunks", {
+          runId,
+          chunkIndex: 2,
+          idempotencyKey: `wm-batch:${runId}:2`,
+          status: "pending",
+          dispatchedAt: now,
+          recipients,
+          sentCount: 0,
+          rejectedCount: 0,
+          createdAt: now,
+        });
+        // 200 delivered + 9 bounces: 9/200 = 4.5% exceeds 4%, but 9/300 = 3.0% is below 4%.
+        for (let i = 0; i < 200; i++) {
+          await ctx.db.insert("broadcastEvents", {
+            broadcastId: `batch_wave:${waveId}`,
+            eventType: "email.delivered",
+            occurredAt: now,
+            webhookEventId: `del_${waveId}_${i}`,
+          });
+        }
+        for (let i = 0; i < 9; i++) {
+          await ctx.db.insert("broadcastEvents", {
+            broadcastId: `batch_wave:${waveId}`,
+            eventType: "email.bounced",
+            occurredAt: now,
+            webhookEventId: `bnc_${waveId}_${i}`,
+          });
+        }
+      });
+    };
+
+    // Case 1: ambiguous resume halts for reconciliation without killing OR sending;
+    // confirming already_sent makes sentCount=300 (9/300=3% < 4%) so the wave completes.
+    const runIdSent = "batch-presend-denom-already-sent";
+    await seedAmbiguousRun(runIdSent, "wave_presend_sent", "presend_denom_sent_campaign");
+    const firstResume = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId: runIdSent,
+      dryRun: false,
+    });
+    expect(firstResume.dryRun).toBe(false);
+    if (!firstResume.dryRun) {
+      expect(firstResume.status).toBe("failed");
+    }
+    expect(calls).toHaveLength(0);
+    const statusAfterHalt = await t.query(internal.broadcast.batchRunner.getBatchBroadcastStatus, {
+      runId: runIdSent,
+    });
+    expect(statusAfterHalt?.needsReconciliation).toBe(true);
+    expect(statusAfterHalt?.failedChunk?.chunkIndex).toBe(2);
+
+    const afterAlreadySent = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId: runIdSent,
+      dryRun: false,
+      expectedChunkIndex: 2,
+      expectedIdempotencyKey: `wm-batch:${runIdSent}:2`,
+      reconciledChunkResolution: "already_sent",
+    });
+    expect(afterAlreadySent.dryRun).toBe(false);
+    if (!afterAlreadySent.dryRun) {
+      expect(afterAlreadySent.status).toBe("completed");
+    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.messages.map((m) => m.to)).toEqual(["tail-wave_presend_sent@realdomain.com"]);
+
+    // Case 2: confirming not_sent keeps sentCount=200 (9/200=4.5% > 4%), so the pre-send
+    // kill gate trips and kills the wave before re-sending chunk 2.
+    calls.length = 0;
+    const runIdNotSent = "batch-presend-denom-not-sent";
+    await seedAmbiguousRun(runIdNotSent, "wave_presend_not_sent", "presend_denom_not_sent_campaign");
+    const secondHalt = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId: runIdNotSent,
+      dryRun: false,
+    });
+    expect(secondHalt.dryRun).toBe(false);
+    if (!secondHalt.dryRun) {
+      expect(secondHalt.status).toBe("failed");
+    }
+    expect(calls).toHaveLength(0);
+
+    const afterNotSent = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId: runIdNotSent,
+      dryRun: false,
+      expectedChunkIndex: 2,
+      expectedIdempotencyKey: `wm-batch:${runIdNotSent}:2`,
+      reconciledChunkResolution: "not_sent",
+    });
+    expect(afterNotSent.dryRun).toBe(false);
+    if (!afterNotSent.dryRun) {
+      expect(afterNotSent.status).toBe("killed");
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("ignores historical empty settled failed chunks when inspecting status or reconciling a later dispatched pending chunk", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    const runId = "batch-ignore-settled-empty-failed";
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      const reg = await ctx.db.insert("registrations", {
+        email: "later-dispatched@realdomain.com",
+        normalizedEmail: "later-dispatched@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "settled_failed_history_campaign",
+        waveId: "wave_settled_failed_history",
+        source: "registrations",
+        status: "failed",
+        stopRequested: false,
+        from: "WorldMonitor <news@mail.worldmonitor.app>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Settled Failed History",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 10,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 10,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 2,
+        sourceExhausted: true,
+        sentCount: 0,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      // Earlier chunk 0 was settled with settleOnly + not_sent: empty failed chunk, no dispatchedAt.
+      await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 0,
+        idempotencyKey: `wm-batch:${runId}:0`,
+        status: "failed",
+        recipients: [],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now - 10_000,
+        completedAt: now - 5_000,
+      });
+      // Later chunk 1 is a live dispatched pending chunk needing explicit reconciliation.
+      await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 1,
+        idempotencyKey: `wm-batch:${runId}:1`,
+        status: "pending",
+        dispatchedAt: now,
+        recipients: [
+          {
+            normalizedEmail: "later-dispatched@realdomain.com",
+            targetType: "registration",
+            targetId: reg,
+          },
+        ],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now,
+      });
+    });
+
+    const status = await t.query(internal.broadcast.batchRunner.getBatchBroadcastStatus, {
+      runId,
+    });
+    expect(status?.failedChunk).toBeNull();
+    expect(status?.pendingChunkIndex).toBe(1);
+    expect(status?.hasPendingDispatchedChunk).toBe(true);
+
+    const resumed = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+      expectedChunkIndex: 1,
+      expectedIdempotencyKey: `wm-batch:${runId}:1`,
+      reconciledChunkResolution: "not_sent",
+    });
+    expect(resumed.dryRun).toBe(false);
+    if (!resumed.dryRun) {
+      expect(resumed.status).toBe("completed");
+    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.options.idempotencyKey).toBe(`wm-batch:${runId}:1:r1`);
+  });
+
+  it("skips post-send kill gate when sentCount + rejectedCount reaches maxRecipients", async () => {
+    const t = convexTest(schema, modules);
+    restoreTransport = setBatchTransportForTests(() => ({
+      name: "reject-one-mock",
+      maxBatchSize: 100,
+      async sendBatch(messages) {
+        if (messages.some((m) => m.to === "bad-cap@realdomain.com")) {
+          throw new ResendSendError(422, "Invalid `to` field");
+        }
+        return { status: "sent", ids: messages.map((m) => `id_${m.to}`) };
+      },
+    }));
+
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      for (const email of [
+        "good-cap@realdomain.com",
+        "bad-cap@realdomain.com",
+        "beyond-cap@realdomain.com",
+      ]) {
+        await ctx.db.insert("registrations", {
+          email,
+          normalizedEmail: email,
+          source: "waitlist",
+          registeredAt: now,
+        });
+      }
+      // Seed a 100% complaint event on this wave: if hasMoreWork mistakenly thought
+      // more work remained after 1 sent + 1 rejected == maxRecipients(2), the post-send
+      // kill gate would mark the already-finished wave as killed instead of completed.
+      await ctx.db.insert("broadcastEvents", {
+        broadcastId: "batch_wave:wave_cap_sent_plus_rejected",
+        eventType: "email.complained",
+        occurredAt: now,
+        webhookEventId: "cmp_cap_sr",
+      });
+    });
+
+    const result = await t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+      campaignId: "cap_sent_plus_rejected_campaign",
+      waveId: "wave_cap_sent_plus_rejected",
+      source: "registrations",
+      subject: "Cap Sent Plus Rejected",
+      htmlTemplate: HTML_TEMPLATE,
+      textTemplate: TEXT_TEMPLATE,
+      physicalAddress: PHYSICAL_ADDRESS,
+      chunkSize: 2,
+      maxRecipients: 2,
+      killGateCheckIntervalChunks: 1,
+      dryRun: false,
+    });
+
+    expect(result.dryRun).toBe(false);
+    if (!result.dryRun) {
+      expect(result.status).toBe("completed");
+      const status = await t.query(internal.broadcast.batchRunner.getBatchBroadcastStatus, {
+        runId: result.runId,
+      });
+      expect(status?.sentCount).toBe(1);
+      expect(status?.rejectedCount).toBe(1);
+    }
+  });
+
+  it("rejects sender overrides outside mail.worldmonitor.app on both dry-run and live start", async () => {
+    const t = convexTest(schema, modules);
+    await expect(
+      t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+        campaignId: "bad_sender_campaign",
+        waveId: "wave_bad_sender_dry",
+        source: "registrations",
+        from: "WorldMonitor <noreply@worldmonitor.app>",
+        subject: "Bad Sender Dry",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        dryRun: true,
+      }),
+    ).rejects.toThrow(/invalid_broadcast_from_domain/);
+
+    await expect(
+      t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+        campaignId: "bad_sender_campaign",
+        waveId: "wave_bad_sender_live",
+        source: "registrations",
+        from: "WorldMonitor <noreply@worldmonitor.app>",
+        subject: "Bad Sender Live",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        dryRun: false,
+      }),
+    ).rejects.toThrow(/invalid_broadcast_from_domain/);
+
+    const runs = await t.run(async (ctx) => ctx.db.query("batchBroadcastRuns").collect());
+    expect(runs).toHaveLength(0);
+  });
+
+  it("does not rekey unresolved recipients when a replay of an already-dispatched bisected chunk withdraws mid-traversal", async () => {
+    const t = convexTest(schema, modules);
+    const runId = "batch-replay-withdraw-no-rekey";
+    let callNum = 0;
+    const sentKeys: string[] = [];
+
+    restoreTransport = setBatchTransportForTests(() => ({
+      name: "replay-bisect-withdraw-mock",
+      maxBatchSize: 100,
+      async sendBatch(messages, options) {
+        callNum++;
+        sentKeys.push(options.idempotencyKey);
+        if (callNum === 1 && messages.length === 4) {
+          // Original chunk key bisected on prior worker; replay hits the same 422 on root.
+          throw new ResendSendError(422, "Invalid `to` field");
+        }
+        if (callNum === 2 && messages.length === 2) {
+          // Left half returns original Resend acceptance. Before right half replays,
+          // one right-half recipient opts out so stillWanted withdraws the replay.
+          await t.run(async (ctx) => {
+            await ctx.db.insert("emailSuppressions", {
+              normalizedEmail: "right-optout@realdomain.com",
+              reason: "unsubscribe",
+              source: "user_unsubscribed",
+              suppressedAt: Date.now(),
+            });
+          });
+          return { status: "sent", ids: ["msg_l1", "msg_l2"] };
+        }
+        throw new Error(`Unexpected sendBatch call #${callNum}`);
+      },
+    }));
+
+    const chunkId = await t.run(async (ctx) => {
+      const now = Date.now();
+      const emails = [
+        "left-1@realdomain.com",
+        "left-2@realdomain.com",
+        "right-optout@realdomain.com",
+        "right-maybe-sent@realdomain.com",
+      ];
+      const recipients: Array<{
+        normalizedEmail: string;
+        targetType: "registration";
+        targetId: string;
+      }> = [];
+      for (const email of emails) {
+        const id = await ctx.db.insert("registrations", {
+          email,
+          normalizedEmail: email,
+          source: "waitlist",
+          registeredAt: now,
+        });
+        recipients.push({ normalizedEmail: email, targetType: "registration", targetId: id });
+      }
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "replay_withdraw_campaign",
+        waveId: "wave_replay_withdraw",
+        source: "registrations",
+        status: "failed",
+        stopRequested: false,
+        from: "WorldMonitor <news@mail.worldmonitor.app>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Replay Withdraw Test",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 4,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 10,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 1,
+        sourceExhausted: true,
+        sentCount: 0,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      return await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 0,
+        idempotencyKey: `wm-batch:${runId}:0`,
+        status: "pending",
+        dispatchedAt: now,
+        recipients,
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now,
+      });
+    });
+
+    const resumed = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+    });
+    expect(resumed.dryRun).toBe(false);
+    if (!resumed.dryRun) {
+      expect(resumed.status).toBe("failed");
+    }
+    // Must NEVER submit right half under a fresh :r1 key.
+    expect(sentKeys).toEqual([`wm-batch:${runId}:0`, `wm-batch:${runId}:0:0-1`]);
+
+    const status = await t.query(internal.broadcast.batchRunner.getBatchBroadcastStatus, {
+      runId,
+    });
+    expect(status?.status).toBe("failed");
+    expect(status?.needsReconciliation).toBe(true);
+    expect(status?.sentCount).toBe(2);
+    expect(status?.failedChunk?.idempotencyKey).toBe(`wm-batch:${runId}:0`);
+
+    const chunkAfter = await t.run(async (ctx) => ctx.db.get(chunkId));
+    expect(chunkAfter?.status).toBe("failed");
+    expect(chunkAfter?.idempotencyKey).toBe(`wm-batch:${runId}:0`);
+    expect(chunkAfter?.dispatchedAt).toBeDefined();
+    expect(chunkAfter?.recipients.map((r) => r.normalizedEmail)).toEqual([
+      "right-optout@realdomain.com",
+      "right-maybe-sent@realdomain.com",
+    ]);
+
+    const stamps = await t.run(async (ctx) => ctx.db.query("batchBroadcastStamps").collect());
+    expect(stamps.map((s) => s.normalizedEmail).sort()).toEqual([
+      "left-1@realdomain.com",
+      "left-2@realdomain.com",
+    ]);
+  });
+
+  it("rejects non-finite pacingMs before creating a run", async () => {
+    const t = convexTest(schema, modules);
+    await expect(
+      t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+        campaignId: "nan_pacing_campaign",
+        waveId: "wave_nan_pacing",
+        source: "registrations",
+        subject: "NaN Pacing",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        pacingMs: Number.NaN,
+        dryRun: false,
+      }),
+    ).rejects.toThrow(/invalid_pacing_ms/);
+
+    const runs = await t.run(async (ctx) => ctx.db.query("batchBroadcastRuns").collect());
+    expect(runs).toHaveLength(0);
+  });
+
+  it("rejects stale or unbound reconciliation decisions (including settleOnly) without mutating a newer chunk", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    const runId = "batch-stale-reconcile-binding";
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      const reg = await ctx.db.insert("registrations", {
+        email: "chunk1-recipient@realdomain.com",
+        normalizedEmail: "chunk1-recipient@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "stale_binding_campaign",
+        waveId: "wave_stale_binding",
+        source: "registrations",
+        status: "failed",
+        needsReconciliation: true,
+        stopRequested: false,
+        from: "WorldMonitor <news@mail.worldmonitor.app>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Stale Binding",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 10,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 10,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 2,
+        sourceExhausted: true,
+        sentCount: 1,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 1,
+        idempotencyKey: `wm-batch:${runId}:1`,
+        status: "failed",
+        dispatchedAt: now,
+        recipients: [
+          {
+            normalizedEmail: "chunk1-recipient@realdomain.com",
+            targetType: "registration",
+            targetId: reg,
+          },
+        ],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now,
+      });
+    });
+
+    // Missing chunk binding must be rejected.
+    const missingBinding = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+      reconciledChunkResolution: "not_sent",
+    });
+    expect(missingBinding.dryRun).toBe(false);
+    if (!missingBinding.dryRun && !missingBinding.resumed) {
+      expect(missingBinding.reason).toContain("reconciliation_requires_chunk_binding");
+    }
+
+    // Stale Operator A decision targeting chunk 0 must be rejected even with settleOnly.
+    const staleNormal = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+      expectedChunkIndex: 0,
+      expectedIdempotencyKey: `wm-batch:${runId}:0`,
+      reconciledChunkResolution: "not_sent",
+    });
+    expect(staleNormal.dryRun).toBe(false);
+    if (!staleNormal.dryRun) {
+      expect(staleNormal.resumed).toBe(false);
+      if (!staleNormal.resumed) {
+        expect(staleNormal.reason).toContain("stale_reconciliation_target");
+      }
+    }
+
+    const staleSettle = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+      expectedChunkIndex: 0,
+      expectedIdempotencyKey: `wm-batch:${runId}:0`,
+      reconciledChunkResolution: "not_sent",
+      settleOnly: true,
+    });
+    expect(staleSettle.dryRun).toBe(false);
+    if (!staleSettle.dryRun) {
+      expect(staleSettle.resumed).toBe(false);
+      if (!staleSettle.resumed) {
+        expect(staleSettle.reason).toContain("stale_reconciliation_target");
+      }
+    }
+    expect(calls).toHaveLength(0);
+
+    // Chunk 1 must remain intact and failed until reconciled with matching chunkIndex + key.
+    const status = await t.query(internal.broadcast.batchRunner.getBatchBroadcastStatus, {
+      runId,
+    });
+    expect(status?.failedChunk?.chunkIndex).toBe(1);
+    expect(status?.failedChunk?.idempotencyKey).toBe(`wm-batch:${runId}:1`);
+  });
+
+  it("halts a replay in _markChunkDispatched when its dispatch crosses the 24h idempotency safety cutoff", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    const runId = "batch-replay-24h-safety-margin";
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      const reg = await ctx.db.insert("registrations", {
+        email: "near-expiry@realdomain.com",
+        normalizedEmail: "near-expiry@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "expiry_margin_campaign",
+        waveId: "wave_expiry_margin",
+        source: "registrations",
+        status: "failed",
+        stopRequested: false,
+        from: "WorldMonitor <news@mail.worldmonitor.app>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Expiry Margin",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 10,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 10,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 1,
+        sourceExhausted: true,
+        sentCount: 0,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      // Dispatched 23h56m ago: inside the 5-minute safety margin before Resend's 24h TTL.
+      await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 0,
+        idempotencyKey: `wm-batch:${runId}:0`,
+        status: "pending",
+        dispatchedAt: now - (23 * 60 + 56) * 60_000,
+        recipients: [
+          {
+            normalizedEmail: "near-expiry@realdomain.com",
+            targetType: "registration",
+            targetId: reg,
+          },
+        ],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now - 24 * 60 * 60_000,
+      });
+    });
+
+    const resumed = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+    });
+    expect(resumed.dryRun).toBe(false);
+    if (!resumed.dryRun) {
+      expect(resumed.status).toBe("failed");
+    }
+    expect(calls).toHaveLength(0);
+
+    const status = await t.query(internal.broadcast.batchRunner.getBatchBroadcastStatus, {
+      runId,
+    });
+    expect(status?.needsReconciliation).toBe(true);
+    expect(status?.lastError).toContain("ambiguous_chunk_idempotency_expired");
+  });
+
+  it("preserves scrubbedAcceptedCount in aggregate sentCount for kill-gate evaluation without creating stamps for erased recipients", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    const runId = "batch-scrubbed-accepted-count";
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      const recipients: Array<{
+        normalizedEmail: string;
+        targetType: "registration";
+        targetId: string;
+      }> = [];
+      // 24 remaining recipients on the failed chunk (1 of the original 25 was erased before reconciliation).
+      for (let i = 0; i < 24; i++) {
+        const email = `kept-${i}@realdomain.com`;
+        const id = await ctx.db.insert("registrations", {
+          email,
+          normalizedEmail: email,
+          source: "waitlist",
+          registeredAt: now,
+        });
+        recipients.push({ normalizedEmail: email, targetType: "registration", targetId: id });
+      }
+      await ctx.db.insert("registrations", {
+        email: "next-chunk@realdomain.com",
+        normalizedEmail: "next-chunk@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "scrubbed_count_campaign",
+        waveId: "wave_scrubbed_count",
+        source: "registrations",
+        status: "failed",
+        needsReconciliation: true,
+        stopRequested: false,
+        from: "WorldMonitor <news@mail.worldmonitor.app>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Scrubbed Count Test",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 25,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 1,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 2,
+        sourceExhausted: false,
+        sentCount: 200,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 1,
+        lastKillGateCheckedChunk: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 1,
+        idempotencyKey: `wm-batch:${runId}:1`,
+        status: "failed",
+        dispatchedAt: now,
+        scrubbedAfterDispatch: true,
+        recipients,
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now,
+      });
+      // 9 bounces: 9/224 = 4.02% would falsely kill, while 9/225 = 4.00% passes (<= 4%).
+      for (let i = 0; i < 9; i++) {
+        await ctx.db.insert("broadcastEvents", {
+          broadcastId: "batch_wave:wave_scrubbed_count",
+          eventType: "email.bounced",
+          occurredAt: now,
+          webhookEventId: `bnc_scrub_${i}`,
+        });
+      }
+    });
+
+    const resumed = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+      expectedChunkIndex: 1,
+      expectedIdempotencyKey: `wm-batch:${runId}:1`,
+      reconciledChunkResolution: "already_sent",
+      scrubbedAcceptedCount: 1,
+    });
+    expect(resumed.dryRun).toBe(false);
+    if (!resumed.dryRun) {
+      expect(resumed.status).toBe("completed");
+    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.messages.map((m) => m.to)).toEqual(["next-chunk@realdomain.com"]);
+
+    const status = await t.query(internal.broadcast.batchRunner.getBatchBroadcastStatus, {
+      runId,
+    });
+    // 200 prior + 24 remaining + 1 scrubbed + 1 next-chunk = 226.
+    expect(status?.sentCount).toBe(226);
+
+    const stamps = await t.run(async (ctx) => ctx.db.query("batchBroadcastStamps").collect());
+    // Only 24 remaining + 1 next-chunk = 25 stamps created (no stamp for erased recipient).
+    expect(stamps).toHaveLength(25);
+  });
+
+  it("rejects non-finite or out-of-range kill-gate thresholds before preview or run creation", async () => {
+    const t = convexTest(schema, modules);
+    for (const badThreshold of [Number.POSITIVE_INFINITY, Number.NaN, -0.01, 1.01]) {
+      await expect(
+        t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+          campaignId: "bad_threshold_campaign",
+          waveId: "wave_bad_bounce",
+          source: "registrations",
+          subject: "Bad Bounce Threshold",
+          htmlTemplate: HTML_TEMPLATE,
+          textTemplate: TEXT_TEMPLATE,
+          physicalAddress: PHYSICAL_ADDRESS,
+          bounceKillThreshold: badThreshold,
+          dryRun: true,
+        }),
+      ).rejects.toThrow(/invalid_kill_gate_threshold/);
+
+      await expect(
+        t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+          campaignId: "bad_threshold_campaign",
+          waveId: "wave_bad_complaint",
+          source: "registrations",
+          subject: "Bad Complaint Threshold",
+          htmlTemplate: HTML_TEMPLATE,
+          textTemplate: TEXT_TEMPLATE,
+          physicalAddress: PHYSICAL_ADDRESS,
+          complaintKillThreshold: badThreshold,
+          dryRun: false,
+        }),
+      ).rejects.toThrow(/invalid_kill_gate_threshold/);
+    }
+    const runs = await t.run(async (ctx) => ctx.db.query("batchBroadcastRuns").collect());
+    expect(runs).toHaveLength(0);
+  });
+
+  it("schedules a continuation instead of sleeping when the next pacing wait exceeds the action wall-clock budget", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+    const sleeps: number[] = [];
+    const restoreSleepOverride = setBatchPacingSleepForTests(async (ms) => {
+      sleeps.push(ms);
+    });
+    const restoreBudget = setInvocationBudgetForTests(30_000);
+    try {
+      await t.run(async (ctx) => {
+        const now = Date.now();
+        for (let i = 0; i < 4; i++) {
+          await ctx.db.insert("registrations", {
+            email: `slowpace${i}@realdomain.com`,
+            normalizedEmail: `slowpace${i}@realdomain.com`,
+            source: "waitlist",
+            registeredAt: now,
+          });
+        }
+      });
+
+      // pacingMs=60_000 exceeds the 30_000 ms action budget: after sending chunk 0,
+      // the runner must schedule a continuation instead of sleeping 60s inside the action.
+      const res = await t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+        campaignId: "slow_pace_budget_campaign",
+        waveId: "wave_slow_pace_budget",
+        source: "registrations",
+        subject: "Slow Pace Budget",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 2,
+        pacingMs: 60_000,
+        maxChunksPerInvocation: 50,
+        dryRun: false,
+      });
+
+      expect(res.dryRun).toBe(false);
+      if (!res.dryRun) {
+        expect(res.status).toBe("sending");
+        expect(res.chunksSentThisInvocation).toBe(1);
+        expect(res.scheduledContinuation).toBe(true);
+      }
+      expect(calls).toHaveLength(1);
+      expect(sleeps).toHaveLength(0);
+    } finally {
+      restoreBudget();
+      restoreSleepOverride();
+    }
+  });
+
+  it("rejects non-canonical physicalAddress values and defaults omitted physicalAddress to PRO_LAUNCH_PHYSICAL_ADDRESS", async () => {
+    const t = convexTest(schema, modules);
+    const wrongAddress = "WorldMonitor Inc., 548 Market St, San Francisco, CA 94104";
+    await expect(
+      t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+        campaignId: "bad_address_campaign",
+        waveId: "wave_bad_address",
+        source: "registrations",
+        subject: "Wrong Address",
+        htmlTemplate: `<p>Hi</p><a href="{{UNSUBSCRIBE_URL}}">Unsub</a><p>${wrongAddress}</p>`,
+        textTemplate: `Hi\n{{UNSUBSCRIBE_URL}}\n${wrongAddress}`,
+        physicalAddress: wrongAddress,
+        dryRun: true,
+      }),
+    ).rejects.toThrow(/invalid_physical_address/);
+
+    const dry = await t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+      campaignId: "default_address_campaign",
+      waveId: "wave_default_address",
+      source: "registrations",
+      subject: "Default Canonical Address",
+      htmlTemplate: HTML_TEMPLATE,
+      textTemplate: TEXT_TEMPLATE,
+      dryRun: true,
+    });
+    expect(dry.dryRun).toBe(true);
+  });
+
+  it("clears scrubbedAfterDispatch when re-pending a chunk after mid-bisect account erasure so the run completes without livelock", async () => {
+    const t = convexTest(schema, modules);
+    const delivered: string[] = [];
+    let callNum = 0;
+
+    restoreTransport = setBatchTransportForTests(() => ({
+      name: "mid-bisect-erasure-mock",
+      maxBatchSize: 100,
+      async sendBatch(messages) {
+        callNum++;
+        if (callNum === 1 && messages.length === 4) {
+          throw new ResendSendError(422, "Invalid `to` field");
+        }
+        if (callNum === 2 && messages.length === 2) {
+          // Slice 1 succeeds; before slice 2 runs, account deletion scrubs recipient #3
+          // and sets scrubbedAfterDispatch = true on the pending chunk.
+          for (const m of messages) delivered.push(m.to);
+          await t.run(async (ctx) => {
+            const chunks = await ctx.db
+              .query("batchBroadcastChunks")
+              .collect();
+            const pending = chunks.find((c) => c.status === "pending");
+            if (!pending) throw new Error("expected pending chunk");
+            await ctx.db.patch(pending._id, {
+              recipients: pending.recipients.filter(
+                (r) => r.normalizedEmail !== "erased-mid@realdomain.com",
+              ),
+              scrubbedAfterDispatch: true,
+            });
+            const regs = await ctx.db.query("registrations").collect();
+            const reg = regs.find((r) => r.normalizedEmail === "erased-mid@realdomain.com");
+            if (reg) await ctx.db.delete(reg._id);
+          });
+          return { status: "sent", ids: messages.map((m) => `id_${m.to}`) };
+        }
+        for (const m of messages) delivered.push(m.to);
+        return { status: "sent", ids: messages.map((m) => `id_${m.to}`) };
+      },
+    }));
+
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      for (const email of [
+        "slice1-a@realdomain.com",
+        "slice1-b@realdomain.com",
+        "erased-mid@realdomain.com",
+        "slice2-keep@realdomain.com",
+      ]) {
+        await ctx.db.insert("registrations", {
+          email,
+          normalizedEmail: email,
+          source: "waitlist",
+          registeredAt: now,
+        });
+      }
+    });
+
+    const result = await t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+      campaignId: "mid_bisect_erasure_campaign",
+      waveId: "wave_mid_bisect_erasure",
+      source: "registrations",
+      subject: "Mid Bisect Erasure",
+      htmlTemplate: HTML_TEMPLATE,
+      textTemplate: TEXT_TEMPLATE,
+      physicalAddress: PHYSICAL_ADDRESS,
+      chunkSize: 4,
+      dryRun: false,
+    });
+
+    expect(result.dryRun).toBe(false);
+    if (!result.dryRun) {
+      expect(result.status).toBe("completed");
+    }
+    expect(delivered.sort()).toEqual([
+      "slice1-a@realdomain.com",
+      "slice1-b@realdomain.com",
+      "slice2-keep@realdomain.com",
+    ]);
+  });
+
+  it("evaluates subsequent mid-wave kill-gate checkpoints without a 30s throttle and kills on bounce spikes arriving after checkpoint 1", async () => {
+    const t = convexTest(schema, modules);
+    const calls: Array<readonly BroadcastBatchMessage[]> = [];
+
+    restoreTransport = setBatchTransportForTests(() => ({
+      name: "late-bounce-killgate-mock",
+      maxBatchSize: 100,
+      async sendBatch(messages) {
+        calls.push(messages);
+        if (calls.length === 2) {
+          // Checkpoint 1 already passed with 0 bounces; insert bounce spike during chunk 2
+          // so checkpoint 2 must immediately trip and halt chunks 3 and 4.
+          await t.run(async (ctx) => {
+            const now = Date.now();
+            await ctx.db.insert("broadcastEvents", {
+              broadcastId: "batch_wave:wave_later_checkpoint",
+              eventType: "email.bounced",
+              occurredAt: now,
+              webhookEventId: "bnc_later_1",
+            });
+          });
+        }
+        return { status: "sent", ids: messages.map((m) => `id_${m.to}`) };
+      },
+    }));
+
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      for (let i = 0; i < 8; i++) {
+        await ctx.db.insert("registrations", {
+          email: `laterkg${i}@realdomain.com`,
+          normalizedEmail: `laterkg${i}@realdomain.com`,
+          source: "waitlist",
+          registeredAt: now,
+        });
+      }
+    });
+
+    const result = await t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+      campaignId: "later_checkpoint_campaign",
+      waveId: "wave_later_checkpoint",
+      source: "registrations",
+      subject: "Later Checkpoint Kill Gate",
+      htmlTemplate: HTML_TEMPLATE,
+      textTemplate: TEXT_TEMPLATE,
+      physicalAddress: PHYSICAL_ADDRESS,
+      chunkSize: 2,
+      killGateCheckIntervalChunks: 1,
+      dryRun: false,
+    });
+
+    expect(result.dryRun).toBe(false);
+    if (!result.dryRun) {
+      expect(result.status).toBe("killed");
+      expect(result.chunksSentThisInvocation).toBe(2);
+    }
+    expect(calls).toHaveLength(2);
+  });
+
+  it("enforces killGateCheckIntervalChunks cadence across multiple milestones", async () => {
+    const t = convexTest(schema, modules);
+    const calls: Array<readonly BroadcastBatchMessage[]> = [];
+
+    restoreTransport = setBatchTransportForTests(() => ({
+      name: "milestone-cadence-mock",
+      maxBatchSize: 100,
+      async sendBatch(messages) {
+        calls.push(messages);
+        if (calls.length === 3) {
+          // Insert bounce after checkpoint 2 passed, on non-milestone chunk 3.
+          // Gate should check at milestone 4 (after chunk 4), stopping chunks 5 and 6.
+          await t.run(async (ctx) => {
+            const now = Date.now();
+            await ctx.db.insert("broadcastEvents", {
+              broadcastId: "batch_wave:wave_milestone_cadence",
+              eventType: "email.bounced",
+              occurredAt: now,
+              webhookEventId: "bnc_cadence_1",
+            });
+          });
+        }
+        return { status: "sent", ids: messages.map((m) => `id_${m.to}`) };
+      },
+    }));
+
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      for (let i = 0; i < 12; i++) {
+        await ctx.db.insert("registrations", {
+          email: `cadence${i}@realdomain.com`,
+          normalizedEmail: `cadence${i}@realdomain.com`,
+          source: "waitlist",
+          registeredAt: now,
+        });
+      }
+    });
+
+    const result = await t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+      campaignId: "milestone_cadence_campaign",
+      waveId: "wave_milestone_cadence",
+      source: "registrations",
+      subject: "Milestone Cadence",
+      htmlTemplate: HTML_TEMPLATE,
+      textTemplate: TEXT_TEMPLATE,
+      physicalAddress: PHYSICAL_ADDRESS,
+      chunkSize: 2,
+      killGateCheckIntervalChunks: 2,
+      dryRun: false,
+    });
+
+    expect(result.dryRun).toBe(false);
+    if (!result.dryRun) {
+      expect(result.status).toBe("killed");
+      expect(result.chunksSentThisInvocation).toBe(4);
+    }
+    expect(calls).toHaveLength(4);
   });
 });

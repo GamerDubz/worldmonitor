@@ -8,7 +8,8 @@ import { isReservedTestEmailDomain } from "./_reservedTestEmail";
 
 export const RESEND_EMAILS_BATCH_URL = "https://api.resend.com/emails/batch";
 export const RESEND_BATCH_MAX_SIZE = 100;
-export const DEFAULT_BROADCAST_FROM = "WorldMonitor <news@mail.worldmonitor.app>";
+export const BROADCAST_FROM_DOMAIN = "mail.worldmonitor.app";
+export const DEFAULT_BROADCAST_FROM = `WorldMonitor <news@${BROADCAST_FROM_DOMAIN}>`;
 export const BROADCAST_FROM_ENV = "BROADCAST_FROM_EMAIL";
 export const DEFAULT_BROADCAST_REPLY_TO = DEFAULT_REPLY_TO;
 export const DEFAULT_BATCH_PACING_MS = 400;
@@ -16,7 +17,8 @@ export const MIN_BATCH_PACING_MS = 334;
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_USER_AGENT = "worldmonitor-convex-broadcast/1.0 (+https://worldmonitor.app)";
-const MAX_EMAIL_LENGTH = 320;
+// RFC 5321 caps forward/reverse-path at 256 octets including angle brackets (254 bare).
+const MAX_EMAIL_LENGTH = 254;
 const LOCAL_PART_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
 const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
@@ -40,6 +42,7 @@ export type BroadcastBatchSendOptions = {
   idempotencyKey: string;
   stillWanted?: () => Promise<boolean>;
   onHttpAttempt?: () => Promise<boolean | void>;
+  onFetchStart?: () => void;
 };
 
 export type BroadcastBatchSendOutcome =
@@ -59,14 +62,44 @@ export type EmailValidationResult =
   | { ok: true; normalizedEmail: string }
   | { ok: false; reason: "empty" | "malformed" | "reserved_domain" };
 
+function extractSenderMailbox(from: string): string | null {
+  if (/[\r\n]/.test(from)) return null;
+  const trimmed = from.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.includes("<") || trimmed.includes(">")) {
+    const match = /^[^<>]*<([^<>]+)>$/.exec(trimmed);
+    return match ? match[1]!.trim() : null;
+  }
+  return trimmed;
+}
+
 export function resolveBroadcastFrom(override?: string): string {
   const candidate = override?.trim() || process.env[BROADCAST_FROM_ENV]?.trim();
-  return candidate && candidate.length > 0 ? candidate : DEFAULT_BROADCAST_FROM;
+  const resolved = candidate && candidate.length > 0 ? candidate : DEFAULT_BROADCAST_FROM;
+  const mailbox = extractSenderMailbox(resolved);
+  const validated = mailbox ? validateBroadcastEmail(mailbox) : null;
+  const domain = validated?.ok ? extractDomain(validated.normalizedEmail) : null;
+  if (domain !== BROADCAST_FROM_DOMAIN) {
+    throw new Error(
+      `[batchTransport] invalid_broadcast_from_domain: "${resolved}" must use the dedicated marketing subdomain "${BROADCAST_FROM_DOMAIN}"`,
+    );
+  }
+  return resolved;
 }
 
 export function sanitizeResendTagValue(raw: string): string {
   const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 256);
   return cleaned.length > 0 ? cleaned : "unknown";
+}
+
+export const BATCH_WAVE_METRIC_PREFIX = "batch_wave:";
+
+/** Namespace self-managed `/emails/batch` wave metrics separately from legacy Resend `broadcast_id`s. */
+export function batchWaveMetricId(waveId: string): string {
+  const raw = waveId.startsWith(BATCH_WAVE_METRIC_PREFIX)
+    ? waveId.slice(BATCH_WAVE_METRIC_PREFIX.length)
+    : waveId;
+  return `${BATCH_WAVE_METRIC_PREFIX}${sanitizeResendTagValue(raw)}`;
 }
 
 export function buildChunkIdempotencyKey(runId: string, chunkIndex: number): string {
@@ -217,6 +250,7 @@ export class ResendBatchTransport implements BroadcastBatchTransport {
         }
       }
       attempt++;
+      options.onFetchStart?.();
       return await this.fetchImpl(RESEND_EMAILS_BATCH_URL, {
         method: "POST",
         headers,
@@ -272,6 +306,11 @@ export class BatchPacer {
     nextAllowedAt?: number | null;
   }) {
     const requested = options?.pacingMs ?? DEFAULT_BATCH_PACING_MS;
+    if (!Number.isFinite(requested)) {
+      throw new Error(
+        `[BatchPacer] invalid_pacing_ms: pacingMs must be a finite number (received ${requested})`,
+      );
+    }
     this.minIntervalMs = Math.max(requested, MIN_BATCH_PACING_MS);
     this.now = options?.now ?? (() => Date.now());
     this.sleep =
@@ -302,6 +341,11 @@ export class BatchPacer {
     }
     this.lastCallAt = this.now();
     return waited;
+  }
+
+  /** Record the actual moment an HTTP send begins (e.g. after a slow dispatch claim). */
+  recordSendStart(): void {
+    this.lastCallAt = this.now();
   }
 }
 
@@ -358,7 +402,7 @@ export function isRecipientValidationError(body: string): boolean {
   ) {
     return false;
   }
-  return /(?:invalid\s+`?to`?(?:\s+field|\[\d+\])?|\bto\[\d+\]|\bthe\s+`?to`?\s+field\b|\binvalid\s+(?:recipient|recipients|email\s+address|email|mailbox)\b|\bmalformed\s+email\b|\brecipients?\s+(?:is|are)\s+invalid\b|\bemail\s+(?:address\s+)?is\s+invalid\b|\bbad\s+recipient\b)/.test(
+  return /(?:invalid\s+(?:`to`|\bto\b(?:\s+field|\[\d+\])?)|\bto\[\d+\]|\bthe\s+`?to`?\s+field\b|\binvalid\s+(?:recipient|recipients|email\s+address|email|mailbox)\b|\bmalformed\s+email\b|\brecipients?\s+(?:is|are)\s+invalid\b|\bemail\s+(?:address\s+)?is\s+invalid\b|\bbad\s+recipient\b)/.test(
     normalized,
   );
 }
@@ -429,6 +473,9 @@ export async function sendChunkWithBisect(args: {
       }
     }
 
+    // Anchor the spacing window to the actual POST start (after any slow dispatch
+    // claim mutation) so consecutive POST starts always stay >= intervalMs apart.
+    pacer?.recordSendStart();
     attempts++;
 
     try {
@@ -438,6 +485,7 @@ export async function sendChunkWithBisect(args: {
           ? async () => (await checkStillWanted(slice)) === "active"
           : undefined,
         onHttpAttempt: pacer ? () => pacer.waitTurn() : undefined,
+        onFetchStart: pacer ? () => pacer.recordSendStart() : undefined,
       });
       if (outcome.status === "withdrawn") {
         withdrawn = true;

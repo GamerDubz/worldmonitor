@@ -28,6 +28,7 @@ import {
   MIN_BATCH_PACING_MS,
   RESEND_BATCH_MAX_SIZE,
   ResendBatchTransport,
+  batchWaveMetricId,
   buildChunkIdempotencyKey,
   computeBatchPayloadHash,
   resolveBroadcastFrom,
@@ -38,18 +39,27 @@ import {
   type BroadcastBatchTransport,
   type StillWantedReason,
 } from "./batchTransport";
+import { PRO_LAUNCH_PHYSICAL_ADDRESS } from "./proLaunchEmailContent";
 
 export const UNSUBSCRIBE_URL_PLACEHOLDER = "{{UNSUBSCRIBE_URL}}";
+export const DEFAULT_BROADCAST_PHYSICAL_ADDRESS = PRO_LAUNCH_PHYSICAL_ADDRESS;
 export const DEFAULT_KILL_GATE_INTERVAL_CHUNKS = 10;
 export const DEFAULT_BOUNCE_KILL_THRESHOLD = 0.04;
 export const DEFAULT_COMPLAINT_KILL_THRESHOLD = 0.0008;
-const DEFAULT_KILL_GATE_MIN_INTERVAL_MS = 30_000;
 const REJECTION_CIRCUIT_BREAKER_RATE = 0.05;
 const REJECTION_CIRCUIT_BREAKER_MIN_COUNT = 5;
 const SOURCE_PAGE_SIZE = 200;
 const DEFAULT_MAX_CHUNKS_PER_INVOCATION = 50;
+// Stay well inside Convex's 30-minute action limit and our 15-minute lease TTL
+// even when pacingMs is large (e.g. 60_000 ms across dozens of chunks).
+const DEFAULT_INVOCATION_BUDGET_MS = 10 * 60_000;
 const LEASE_TTL_MS = 15 * 60_000;
 const RESEND_IDEMPOTENCY_TTL_MS = 24 * 60 * 60_000;
+// Stop replaying a previously dispatched key 5 minutes before Resend's 24h TTL
+// closes so prepare/hash/pacing/POST latency cannot cross the expiry boundary.
+const RESEND_IDEMPOTENCY_REPLAY_SAFETY_MARGIN_MS = 5 * 60_000;
+const RESEND_IDEMPOTENCY_REPLAY_CUTOFF_MS =
+  RESEND_IDEMPOTENCY_TTL_MS - RESEND_IDEMPOTENCY_REPLAY_SAFETY_MARGIN_MS;
 
 const batchRecipientValidator = v.object({
   normalizedEmail: v.string(),
@@ -72,7 +82,7 @@ function makeLeaseId(): string {
 
 let testTransportFactory: (() => BroadcastBatchTransport) | null = null;
 let testPacingSleep: ((ms: number) => Promise<void>) | null = null;
-let testKillGateMinIntervalMs: number | null = null;
+let testInvocationBudgetMs: number | null = null;
 
 /** Test seam: inject a mock BroadcastBatchTransport. Returns a restore function. */
 export function setBatchTransportForTests(
@@ -96,13 +106,22 @@ export function setBatchPacingSleepForTests(
   };
 }
 
-/** Test seam: override minimum wall-clock interval between mid-wave kill-gate checks. */
-export function setKillGateMinIntervalForTests(intervalMs: number | null): () => void {
-  const prev = testKillGateMinIntervalMs;
-  testKillGateMinIntervalMs = intervalMs;
+/** Test seam: override wall-clock budget per action invocation before scheduling continuation. */
+export function setInvocationBudgetForTests(budgetMs: number | null): () => void {
+  const prev = testInvocationBudgetMs;
+  testInvocationBudgetMs = budgetMs;
   return () => {
-    testKillGateMinIntervalMs = prev;
+    testInvocationBudgetMs = prev;
   };
+}
+
+function validateKillGateThreshold(name: string, value: number): number {
+  if (!Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error(
+      `[batchRunner] invalid_kill_gate_threshold: ${name} must be a finite number in [0, 1] (received ${value})`,
+    );
+  }
+  return value;
 }
 
 function createTransport(from: string, replyTo: string): BroadcastBatchTransport {
@@ -136,6 +155,11 @@ function validateTemplatesAndAddress(args: {
   ) {
     throw new Error(
       "[batchRunner] physicalAddress must be a real CAN-SPAM postal address (not empty or placeholder)",
+    );
+  }
+  if (address !== DEFAULT_BROADCAST_PHYSICAL_ADDRESS) {
+    throw new Error(
+      `[batchRunner] invalid_physical_address: physicalAddress must match canonical CAN-SPAM address "${DEFAULT_BROADCAST_PHYSICAL_ADDRESS}"`,
     );
   }
   if (!args.htmlTemplate.includes(UNSUBSCRIBE_URL_PLACEHOLDER)) {
@@ -211,17 +235,23 @@ async function doesSourceRecipientExist(
   ctx: QueryCtx | MutationCtx,
   targetType: "user" | "registration",
   targetId: string,
+  expectedNormalizedEmail: string,
 ): Promise<boolean> {
   if (targetType === "registration") {
     const docId = ctx.db.normalizeId("registrations", targetId);
     if (!docId) return false;
-    return (await ctx.db.get(docId)) !== null;
+    const reg = await ctx.db.get(docId);
+    if (!reg) return false;
+    const currentEmail = (reg.normalizedEmail || reg.email || "").trim().toLowerCase();
+    return currentEmail === expectedNormalizedEmail;
   }
   const user = await ctx.db
     .query("users")
     .withIndex("by_userId", (q) => q.eq("userId", targetId))
     .first();
-  return user !== null;
+  if (!user) return false;
+  const currentEmail = (user.normalizedEmail || user.email || "").trim().toLowerCase();
+  return currentEmail === expectedNormalizedEmail;
 }
 
 async function hasPendingDispatchedChunk(
@@ -337,11 +367,10 @@ export const _scanDryRunPage = internalQuery({
     campaignId: v.string(),
     source: v.union(v.literal("registrations"), v.literal("users")),
     cursor: v.union(v.string(), v.null()),
-    remainingCap: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     const page = await readSourcePage(ctx, args.source, args.cursor, SOURCE_PAGE_SIZE);
-    const checkedRows = await Promise.all(
+    const outcomes = await Promise.all(
       page.rows.map(async (row) => {
         const validated = validateBroadcastEmail(row.rawEmail);
         if (!validated.ok) {
@@ -364,38 +393,8 @@ export const _scanDryRunPage = internalQuery({
       }),
     );
 
-    let eligible = 0;
-    let skippedInvalid = 0;
-    let skippedSuppressed = 0;
-    let skippedDeleting = 0;
-    let skippedDuplicate = 0;
-    const seenEmails: string[] = [];
-
-    for (const outcome of checkedRows) {
-      if (args.remainingCap !== undefined && eligible >= args.remainingCap) {
-        break;
-      }
-      if (outcome.status === "invalid") {
-        skippedInvalid++;
-      } else if (outcome.status === "duplicate") {
-        skippedDuplicate++;
-      } else if (outcome.status === "suppressed") {
-        skippedSuppressed++;
-      } else if (outcome.status === "deleting") {
-        skippedDeleting++;
-      } else {
-        eligible++;
-        seenEmails.push(outcome.email);
-      }
-    }
-
     return {
-      eligible,
-      skippedInvalid,
-      skippedSuppressed,
-      skippedDeleting,
-      skippedDuplicate,
-      seenEmails,
+      outcomes,
       isDone: page.isDone,
       continueCursor: page.continueCursor,
     };
@@ -423,6 +422,13 @@ export const _createBatchRun = internalMutation({
     maxRecipients: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
+    if (!Number.isFinite(args.pacingMs)) {
+      throw new Error(
+        `[batchRunner] invalid_pacing_ms: pacingMs must be a finite number (received ${args.pacingMs})`,
+      );
+    }
+    validateKillGateThreshold("bounceKillThreshold", args.bounceKillThreshold);
+    validateKillGateThreshold("complaintKillThreshold", args.complaintKillThreshold);
     const existing = await ctx.db
       .query("batchBroadcastRuns")
       .withIndex("by_runId", (q) => q.eq("runId", args.runId))
@@ -463,7 +469,7 @@ export const _createBatchRun = internalMutation({
         );
       }
     }
-    for (const checkStatus of ["failed", "stopped"] as const) {
+    for (const checkStatus of ["failed", "stopped", "killed"] as const) {
       const peerRuns = await ctx.db
         .query("batchBroadcastRuns")
         .withIndex("by_campaign_status", (q) =>
@@ -532,6 +538,25 @@ export const _markChunkDispatched = internalMutation({
       return { ok: false as const, reason: "stopped" as const };
     }
     const now = Date.now();
+    if (
+      chunk.dispatchedAt !== undefined &&
+      now - chunk.dispatchedAt >= RESEND_IDEMPOTENCY_REPLAY_CUTOFF_MS
+    ) {
+      const reason = `ambiguous_chunk_idempotency_expired: chunk ${chunk.chunkIndex} replay reached Resend's 24h idempotency cutoff; reconcile in Resend before resuming`;
+      await ctx.db.patch(chunkDocId, {
+        status: "failed",
+        completedAt: now,
+      });
+      await ctx.db.patch(run._id, {
+        status: "failed",
+        needsReconciliation: true,
+        lastError: reason,
+        activeLeaseId: undefined,
+        activeLeaseExpiresAt: undefined,
+        updatedAt: now,
+      });
+      return { ok: false as const, reason: "ambiguous_after_dispatch" as const };
+    }
     // Atomically revalidate chunk membership and recipient eligibility right before
     // claiming dispatch so an opt-out or account erasure committed between _isRunActive
     // and _markChunkDispatched is never missed.
@@ -553,7 +578,7 @@ export const _markChunkDispatched = internalMutation({
               recipient.targetId,
               recipient.normalizedEmail,
             ),
-            doesSourceRecipientExist(ctx, recipient.targetType, recipient.targetId),
+            doesSourceRecipientExist(ctx, recipient.targetType, recipient.targetId, recipient.normalizedEmail),
           ]);
           return !stamped && !suppressed && !deleting && exists;
         }),
@@ -666,20 +691,24 @@ export const _prepareOrLoadNextChunk = internalMutation({
               recipient.targetId,
               recipient.normalizedEmail,
             ),
-            doesSourceRecipientExist(ctx, recipient.targetType, recipient.targetId),
+            doesSourceRecipientExist(ctx, recipient.targetType, recipient.targetId, recipient.normalizedEmail),
           ]);
-          if (stamped) return { status: "duplicate" as const };
-          if (suppressed) return { status: "suppressed" as const };
-          if (deleting || !exists) return { status: "deleting" as const };
-          return { status: "keep" as const, recipient };
+          if (stamped) return { status: "duplicate" as const, recipient, deleting };
+          if (suppressed) return { status: "suppressed" as const, recipient, deleting };
+          if (deleting || !exists) return { status: "deleting" as const, recipient, deleting };
+          return { status: "keep" as const, recipient, deleting: false };
         }),
       );
 
       const filtered: CandidateRecipient[] = [];
+      const reconciliationRecipients: CandidateRecipient[] = [];
       let newlySuppressed = 0;
       let newlyDeleting = 0;
       let newlyDuplicate = 0;
       for (const outcome of checkedPending) {
+        if (!outcome.deleting) {
+          reconciliationRecipients.push(outcome.recipient);
+        }
         if (outcome.status === "duplicate") newlyDuplicate++;
         else if (outcome.status === "suppressed") newlySuppressed++;
         else if (outcome.status === "deleting") newlyDeleting++;
@@ -688,7 +717,7 @@ export const _prepareOrLoadNextChunk = internalMutation({
 
       const dispatchExpired =
         pendingChunk.dispatchedAt !== undefined &&
-        now - pendingChunk.dispatchedAt >= RESEND_IDEMPOTENCY_TTL_MS;
+        now - pendingChunk.dispatchedAt >= RESEND_IDEMPOTENCY_REPLAY_CUTOFF_MS;
       const recipientsChanged =
         newlySuppressed > 0 ||
         newlyDeleting > 0 ||
@@ -700,12 +729,15 @@ export const _prepareOrLoadNextChunk = internalMutation({
         // either its recipients changed or Resend's 24h idempotency window
         // expired. Halt and require explicit operator reconciliation before
         // resuming so we never double-send or silently skip recipients.
+        // Retain non-deleting recipients (including email-changed or suppressed
+        // addresses Resend may have already accepted) so reconciliation can stamp
+        // them accurately, while still scrubbing actively deleting accounts.
         const reason = dispatchExpired
           ? `ambiguous_chunk_idempotency_expired: chunk ${pendingChunk.chunkIndex} dispatched >24h ago; reconcile in Resend before resuming`
           : `ambiguous_chunk_with_opt_out: chunk ${pendingChunk.chunkIndex} was already dispatched before recipients changed; reconcile in Resend before resuming`;
         await ctx.db.patch(pendingChunk._id, {
           status: "failed",
-          recipients: filtered,
+          recipients: reconciliationRecipients,
           completedAt: now,
         });
         await ctx.db.patch(run._id, {
@@ -753,6 +785,8 @@ export const _prepareOrLoadNextChunk = internalMutation({
           chunkIndex: pendingChunk.chunkIndex,
           idempotencyKey: derivedKey,
           recipients: filtered,
+          wasAlreadyDispatched: false,
+          dispatchedAt: undefined,
           runSnapshot: toRunSnapshot(run),
         };
       }
@@ -771,6 +805,8 @@ export const _prepareOrLoadNextChunk = internalMutation({
         chunkIndex: pendingChunk.chunkIndex,
         idempotencyKey: pendingChunk.idempotencyKey,
         recipients: pendingChunk.recipients,
+        wasAlreadyDispatched: pendingChunk.dispatchedAt !== undefined,
+        dispatchedAt: pendingChunk.dispatchedAt,
         runSnapshot: toRunSnapshot(run),
       };
     }
@@ -913,6 +949,8 @@ export const _prepareOrLoadNextChunk = internalMutation({
       chunkIndex,
       idempotencyKey,
       recipients: picked,
+      wasAlreadyDispatched: false,
+      dispatchedAt: undefined,
       runSnapshot: toRunSnapshot(run, { sourceExhausted }),
     };
   },
@@ -943,7 +981,7 @@ export const _isRunActive = internalQuery({
             recipient.targetId,
             recipient.normalizedEmail,
           ),
-          doesSourceRecipientExist(ctx, recipient.targetType, recipient.targetId),
+          doesSourceRecipientExist(ctx, recipient.targetType, recipient.targetId, recipient.normalizedEmail),
         ]);
         return !suppressed && !deleting && exists;
       }),
@@ -960,6 +998,7 @@ export const _completeBatchChunk = internalMutation({
     sentEmails: v.array(v.string()),
     rejectedEmails: v.array(v.string()),
     withdrawn: v.boolean(),
+    wasReplay: v.optional(v.boolean()),
     withdrawalReason: v.optional(
       v.union(
         v.literal("stopped"),
@@ -1089,9 +1128,11 @@ export const _completeBatchChunk = internalMutation({
       ) {
         continue;
       }
+      // Record recipient-specific batch 422 rejections as marketing-only suppressions
+      // so transactional/billing mail stays unblocked and existing opt-outs are preserved.
       await upsertEmailSuppression(ctx, {
         email: normalizedEmail,
-        reason: "bounce",
+        reason: "unsubscribe",
         source: `batch-422-bisect:${run.runId}`,
         now,
       });
@@ -1124,6 +1165,38 @@ export const _completeBatchChunk = internalMutation({
     }
 
     if (args.withdrawn && remainingRecipients.length > 0) {
+      // On a replay of an already-dispatched chunk, a prior worker may have bisected
+      // and submitted sub-slices before exiting. Never mint a fresh idempotency key
+      // for unresolved recipients after replay progress or a recipient change: persist
+      // confirmed results, preserve the original idempotency key, and require operator
+      // reconciliation for the remaining recipients.
+      const replayNeedsReconciliation =
+        args.wasReplay === true &&
+        (args.sentEmails.length > 0 ||
+          args.rejectedEmails.length > 0 ||
+          args.withdrawalReason === "recipients_changed");
+      if (replayNeedsReconciliation) {
+        await ctx.db.patch(args.chunkDocId, {
+          status: "failed",
+          recipients: remainingRecipients,
+          sentCount: totalChunkSent,
+          rejectedCount: totalChunkRejected,
+          completedAt: now,
+        });
+        await ctx.db.patch(run._id, {
+          status: "failed",
+          needsReconciliation: true,
+          lastError: `replay_withdrawn_with_unresolved_recipients: chunk ${chunk.chunkIndex} replay withdrew (${args.withdrawalReason ?? "withdrawn"}) with ${remainingRecipients.length} unresolved recipient(s); reconcile in Resend under ${chunk.idempotencyKey}`,
+          sentCount: projectedSent,
+          rejectedCount: projectedRejected,
+          activeLeaseId: undefined,
+          activeLeaseExpiresAt: undefined,
+          ...pacingPatch,
+          updatedAt: now,
+        });
+        return { outcome: "failed" as const };
+      }
+
       // If nothing in this chunk was settled AND a batch POST was already dispatched
       // under chunk.idempotencyKey, preserve idempotencyKey/dispatchedAt/payloadHash
       // so resume either replays under the exact same Idempotency-Key or halts for
@@ -1152,6 +1225,7 @@ export const _completeBatchChunk = internalMutation({
           dispatchedAt: undefined,
           payloadHash: undefined,
           failedIdempotencyKey: undefined,
+          scrubbedAfterDispatch: undefined,
         });
       }
       const shouldContinue =
@@ -1175,7 +1249,8 @@ export const _completeBatchChunk = internalMutation({
     const nextChunksProcessed = run.chunksProcessed + 1;
     const hasMoreWork =
       !run.sourceExhausted &&
-      (run.maxRecipients === undefined || projectedSent < run.maxRecipients);
+      (run.maxRecipients === undefined ||
+        projectedSent + projectedRejected < run.maxRecipients);
 
     await ctx.db.patch(args.chunkDocId, {
       status: chunkStatus,
@@ -1183,6 +1258,7 @@ export const _completeBatchChunk = internalMutation({
       sentCount: totalChunkSent,
       rejectedCount: totalChunkRejected,
       failedIdempotencyKey: undefined,
+      scrubbedAfterDispatch: undefined,
       completedAt: now,
     });
 
@@ -1219,20 +1295,38 @@ export const _markRunKilled = internalMutation({
     }
     const now = Date.now();
     // Scrub any undispatched pending chunk so killed runs do not retain residual recipient PII.
+    // If a pending chunk was already dispatched (e.g., killed on an overdue checkpoint before
+    // replaying a crashed dispatch), mark it failed and require reconciliation before any
+    // replacement wave can start for this campaign.
     const pendingChunk = await ctx.db
       .query("batchBroadcastChunks")
       .withIndex("by_runId_status", (q) => q.eq("runId", runId).eq("status", "pending"))
       .first();
-    if (pendingChunk && pendingChunk.dispatchedAt === undefined) {
-      await ctx.db.patch(pendingChunk._id, {
-        status: "failed",
-        recipients: [],
-        completedAt: now,
-      });
+    let killedWithDispatchedChunk = false;
+    if (pendingChunk) {
+      if (pendingChunk.dispatchedAt === undefined) {
+        await ctx.db.patch(pendingChunk._id, {
+          status: "failed",
+          recipients: [],
+          completedAt: now,
+        });
+      } else {
+        killedWithDispatchedChunk = true;
+        await ctx.db.patch(pendingChunk._id, {
+          status: "failed",
+          completedAt: now,
+        });
+      }
     }
     await ctx.db.patch(run._id, {
       status: "killed",
       killGateReason: reason,
+      ...(killedWithDispatchedChunk && pendingChunk
+        ? {
+            needsReconciliation: true,
+            lastError: `kill_gate_tripped_with_dispatched_chunk: ${reason}; reconcile chunk ${pendingChunk.chunkIndex} in Resend before starting another wave`,
+          }
+        : {}),
       activeLeaseId: undefined,
       activeLeaseExpiresAt: undefined,
       updatedAt: now,
@@ -1242,8 +1336,13 @@ export const _markRunKilled = internalMutation({
 });
 
 export const _markRunFailed = internalMutation({
-  args: { runId: v.string(), leaseId: v.string(), error: v.string() },
-  handler: async (ctx, { runId, leaseId, error }) => {
+  args: {
+    runId: v.string(),
+    leaseId: v.string(),
+    error: v.string(),
+    reconcileChunkDocId: v.optional(v.id("batchBroadcastChunks")),
+  },
+  handler: async (ctx, { runId, leaseId, error, reconcileChunkDocId }) => {
     const run = await ctx.db
       .query("batchBroadcastRuns")
       .withIndex("by_runId", (q) => q.eq("runId", runId))
@@ -1251,12 +1350,23 @@ export const _markRunFailed = internalMutation({
     if (!run || run.activeLeaseId !== leaseId || run.status === "completed") {
       return { ok: false as const };
     }
+    const now = Date.now();
+    if (reconcileChunkDocId) {
+      const chunk = await ctx.db.get(reconcileChunkDocId);
+      if (chunk && chunk.runId === runId && chunk.status === "pending") {
+        await ctx.db.patch(reconcileChunkDocId, {
+          status: "failed",
+          completedAt: now,
+        });
+      }
+    }
     await ctx.db.patch(run._id, {
       status: "failed",
+      ...(reconcileChunkDocId ? { needsReconciliation: true } : {}),
       lastError: error.slice(0, 500),
       activeLeaseId: undefined,
       activeLeaseExpiresAt: undefined,
-      updatedAt: Date.now(),
+      updatedAt: now,
     });
     return { ok: true as const };
   },
@@ -1280,13 +1390,312 @@ export const _recordKillGateChecked = internalMutation({
   },
 });
 
+type ReconciledChunkResolutionInput =
+  | "already_sent"
+  | "not_sent"
+  | { sentEmails: string[]; notSentEmails: string[] };
+
+async function filterActiveRequeueRecipients(
+  ctx: MutationCtx,
+  recipients: readonly CandidateRecipient[],
+): Promise<CandidateRecipient[]> {
+  const checks = await Promise.all(
+    recipients.map(async (recipient) => {
+      const [deleting, exists] = await Promise.all([
+        isRecipientAccountDeleting(
+          ctx,
+          recipient.targetType,
+          recipient.targetId,
+          recipient.normalizedEmail,
+        ),
+        doesSourceRecipientExist(
+          ctx,
+          recipient.targetType,
+          recipient.targetId,
+          recipient.normalizedEmail,
+        ),
+      ]);
+      return !deleting && exists ? recipient : null;
+    }),
+  );
+  return checks.filter((r): r is CandidateRecipient => r !== null);
+}
+
+async function reconcileFailedChunk(
+  ctx: MutationCtx,
+  run: Doc<"batchBroadcastRuns">,
+  failedChunk: Doc<"batchBroadcastChunks">,
+  resolution: ReconciledChunkResolutionInput,
+  now: number,
+  options: { keepKilled: boolean; scrubbedAcceptedCount?: number },
+): Promise<{ reconciledSentCount: number; reconciledChunksProcessed: number }> {
+  const scrubbedAcceptedCount = options.scrubbedAcceptedCount ?? 0;
+  if (!Number.isInteger(scrubbedAcceptedCount) || scrubbedAcceptedCount < 0) {
+    throw new Error(
+      `[batchRunner] invalid_scrubbed_accepted_count: scrubbedAcceptedCount must be a non-negative integer (received ${scrubbedAcceptedCount})`,
+    );
+  }
+  if (resolution === "not_sent" && scrubbedAcceptedCount > 0) {
+    throw new Error(
+      `[batchRunner] invalid_scrubbed_accepted_count: scrubbedAcceptedCount cannot be > 0 when reconciledChunkResolution is "not_sent"`,
+    );
+  }
+
+  if (resolution === "already_sent") {
+    const reconciledSentCount = failedChunk.recipients.length + scrubbedAcceptedCount;
+    for (const recipient of failedChunk.recipients) {
+      if (
+        await isRecipientAccountDeleting(
+          ctx,
+          recipient.targetType,
+          recipient.targetId,
+          recipient.normalizedEmail,
+        )
+      ) {
+        continue;
+      }
+      await ensureCampaignStamp(ctx, run, recipient, now);
+    }
+    await ctx.db.patch(failedChunk._id, {
+      status: failedChunk.rejectedCount > 0 ? "partial" : "sent",
+      sentCount: failedChunk.sentCount + reconciledSentCount,
+      recipients: [],
+      failedIdempotencyKey: undefined,
+      scrubbedAfterDispatch: undefined,
+      completedAt: now,
+    });
+    return { reconciledSentCount, reconciledChunksProcessed: 1 };
+  }
+
+  if (resolution === "not_sent") {
+    if (options.keepKilled) {
+      // Killed runs never resume sending; clear recipients & dispatch markers so a
+      // replacement wave can deliver them cleanly without duplicate-send risk.
+      await ctx.db.patch(failedChunk._id, {
+        status: "failed",
+        recipients: [],
+        dispatchedAt: undefined,
+        payloadHash: undefined,
+        failedIdempotencyKey: undefined,
+        scrubbedAfterDispatch: undefined,
+        completedAt: now,
+      });
+      return { reconciledSentCount: 0, reconciledChunksProcessed: 0 };
+    }
+    // Strip deleting/erased/email-changed recipients BEFORE moving this chunk from
+    // `failed` to `pending` so concurrent account erasure paginating `failed` never
+    // misses a recipient that moved back into the already-scanned `pending` partition.
+    const activeRecipients = await filterActiveRequeueRecipients(ctx, failedChunk.recipients);
+    if (activeRecipients.length === 0) {
+      await ctx.db.patch(failedChunk._id, {
+        status: failedChunk.rejectedCount > 0 ? "partial" : "sent",
+        recipients: [],
+        dispatchedAt: undefined,
+        payloadHash: undefined,
+        failedIdempotencyKey: undefined,
+        scrubbedAfterDispatch: undefined,
+        completedAt: now,
+      });
+      return { reconciledSentCount: 0, reconciledChunksProcessed: 1 };
+    }
+    const nextRecheckSeq = (failedChunk.recheckSeq ?? 0) + 1;
+    const baseKey = buildChunkIdempotencyKey(run.runId, failedChunk.chunkIndex);
+    await ctx.db.patch(failedChunk._id, {
+      status: "pending",
+      recipients: activeRecipients,
+      idempotencyKey: `${baseKey}:r${nextRecheckSeq}`,
+      recheckSeq: nextRecheckSeq,
+      dispatchedAt: undefined,
+      payloadHash: undefined,
+      failedIdempotencyKey: undefined,
+      scrubbedAfterDispatch: undefined,
+      completedAt: undefined,
+    });
+    return { reconciledSentCount: 0, reconciledChunksProcessed: 0 };
+  }
+
+  const sentSet = new Set(
+    resolution.sentEmails.map((e) => e.trim().toLowerCase()).filter(Boolean),
+  );
+  const notSentSet = new Set(
+    resolution.notSentEmails.map((e) => e.trim().toLowerCase()).filter(Boolean),
+  );
+  for (const email of sentSet) {
+    if (notSentSet.has(email)) {
+      throw new Error(
+        `[batchRunner] reconciledChunkResolution lists ${maskEmailForLog(email)} in both sentEmails and notSentEmails`,
+      );
+    }
+  }
+  const chunkEmails = new Set(failedChunk.recipients.map((r) => r.normalizedEmail));
+  for (const email of [...sentSet, ...notSentSet]) {
+    if (!chunkEmails.has(email)) {
+      throw new Error(
+        `[batchRunner] reconciledChunkResolution contains recipient ${maskEmailForLog(email)} not present in failed chunk ${failedChunk.chunkIndex}`,
+      );
+    }
+  }
+  const sentRecipients: CandidateRecipient[] = [];
+  const notSentRecipients: CandidateRecipient[] = [];
+  let missingCount = 0;
+  for (const recipient of failedChunk.recipients) {
+    if (sentSet.has(recipient.normalizedEmail)) {
+      sentRecipients.push(recipient);
+    } else if (notSentSet.has(recipient.normalizedEmail)) {
+      notSentRecipients.push(recipient);
+    } else {
+      missingCount++;
+    }
+  }
+  if (missingCount > 0) {
+    throw new Error(
+      `[batchRunner] reconciledChunkResolution must account for all ${failedChunk.recipients.length} recipients in failed chunk ${failedChunk.chunkIndex} (${missingCount} missing)`,
+    );
+  }
+
+  const reconciledSentCount = sentRecipients.length + scrubbedAcceptedCount;
+  for (const recipient of sentRecipients) {
+    if (
+      await isRecipientAccountDeleting(
+        ctx,
+        recipient.targetType,
+        recipient.targetId,
+        recipient.normalizedEmail,
+      )
+    ) {
+      continue;
+    }
+    await ensureCampaignStamp(ctx, run, recipient, now);
+  }
+  const activeNotSentRecipients = options.keepKilled
+    ? []
+    : await filterActiveRequeueRecipients(ctx, notSentRecipients);
+  if (activeNotSentRecipients.length === 0 || options.keepKilled) {
+    const chunkCompleted = notSentRecipients.length === 0 || (!options.keepKilled && activeNotSentRecipients.length === 0);
+    await ctx.db.patch(failedChunk._id, {
+      status: chunkCompleted
+        ? failedChunk.rejectedCount > 0
+          ? "partial"
+          : "sent"
+        : "failed",
+      sentCount: failedChunk.sentCount + reconciledSentCount,
+      recipients: [],
+      dispatchedAt: chunkCompleted ? failedChunk.dispatchedAt : undefined,
+      payloadHash: chunkCompleted ? failedChunk.payloadHash : undefined,
+      failedIdempotencyKey: undefined,
+      scrubbedAfterDispatch: undefined,
+      completedAt: now,
+    });
+    return {
+      reconciledSentCount,
+      reconciledChunksProcessed: chunkCompleted ? 1 : 0,
+    };
+  }
+
+  const nextRecheckSeq = (failedChunk.recheckSeq ?? 0) + 1;
+  const baseKey = buildChunkIdempotencyKey(run.runId, failedChunk.chunkIndex);
+  await ctx.db.patch(failedChunk._id, {
+    status: "pending",
+    recipients: activeNotSentRecipients,
+    sentCount: failedChunk.sentCount + reconciledSentCount,
+    idempotencyKey: `${baseKey}:r${nextRecheckSeq}`,
+    recheckSeq: nextRecheckSeq,
+    dispatchedAt: undefined,
+    payloadHash: undefined,
+    failedIdempotencyKey: undefined,
+    scrubbedAfterDispatch: undefined,
+    completedAt: undefined,
+  });
+  return { reconciledSentCount, reconciledChunksProcessed: 0 };
+}
+
+async function findActiveFailedChunk(
+  ctx: QueryCtx | MutationCtx,
+  runId: string,
+): Promise<Doc<"batchBroadcastChunks"> | null> {
+  const failedChunks = await ctx.db
+    .query("batchBroadcastChunks")
+    .withIndex("by_runId_status", (q) => q.eq("runId", runId).eq("status", "failed"))
+    .collect();
+  // Exclude already-settled historical failed chunks (empty recipients and no
+  // unresolved dispatch marker) and prefer the most recent unresolved failure.
+  for (let i = failedChunks.length - 1; i >= 0; i--) {
+    const chunk = failedChunks[i]!;
+    if (chunk.recipients.length > 0 || chunk.dispatchedAt !== undefined) {
+      return chunk;
+    }
+  }
+  return null;
+}
+
+async function findActiveReconcilableChunk(
+  ctx: QueryCtx | MutationCtx,
+  runId: string,
+): Promise<Doc<"batchBroadcastChunks"> | null> {
+  const activeFailed = await findActiveFailedChunk(ctx, runId);
+  if (activeFailed) return activeFailed;
+  const pendingChunk = await ctx.db
+    .query("batchBroadcastChunks")
+    .withIndex("by_runId_status", (q) => q.eq("runId", runId).eq("status", "pending"))
+    .first();
+  return pendingChunk && pendingChunk.dispatchedAt !== undefined ? pendingChunk : null;
+}
+
+function verifyReconciliationTarget(
+  targetChunk: Doc<"batchBroadcastChunks"> | null,
+  expectedChunkIndex: number | undefined,
+  expectedIdempotencyKey: string | undefined,
+  allowNoTarget: boolean,
+): { ok: true } | { ok: false; reason: string } {
+  if (!targetChunk) {
+    if (!allowNoTarget || expectedChunkIndex !== undefined || expectedIdempotencyKey !== undefined) {
+      return {
+        ok: false,
+        reason: `stale_reconciliation_target: no active reconcilable chunk remains for chunk ${expectedChunkIndex ?? "unknown"} (${expectedIdempotencyKey ?? "unknown"}); refresh getBatchBroadcastStatus`,
+      };
+    }
+    return { ok: true };
+  }
+  if (expectedChunkIndex === undefined || expectedIdempotencyKey === undefined) {
+    return {
+      ok: false,
+      reason: `reconciliation_requires_chunk_binding: pass expectedChunkIndex (${targetChunk.chunkIndex}) and expectedIdempotencyKey (${targetChunk.idempotencyKey}) from getBatchBroadcastStatus`,
+    };
+  }
+  if (
+    targetChunk.chunkIndex !== expectedChunkIndex ||
+    targetChunk.idempotencyKey !== expectedIdempotencyKey
+  ) {
+    return {
+      ok: false,
+      reason: `stale_reconciliation_target: expected chunk ${expectedChunkIndex} (${expectedIdempotencyKey}) but active chunk is ${targetChunk.chunkIndex} (${targetChunk.idempotencyKey}); refresh getBatchBroadcastStatus`,
+    };
+  }
+  return { ok: true };
+}
+
 export const _prepareResumeRun = internalMutation({
   args: {
     runId: v.string(),
     leaseId: v.string(),
     reconciledChunkResolution: v.optional(reconciledChunkResolutionValidator),
+    expectedChunkIndex: v.optional(v.number()),
+    expectedIdempotencyKey: v.optional(v.string()),
+    scrubbedAcceptedCount: v.optional(v.number()),
+    settleOnly: v.optional(v.boolean()),
   },
-  handler: async (ctx, { runId, leaseId, reconciledChunkResolution }) => {
+  handler: async (
+    ctx,
+    {
+      runId,
+      leaseId,
+      reconciledChunkResolution,
+      expectedChunkIndex,
+      expectedIdempotencyKey,
+      scrubbedAcceptedCount,
+      settleOnly,
+    },
+  ) => {
     const run = await ctx.db
       .query("batchBroadcastRuns")
       .withIndex("by_runId", (q) => q.eq("runId", runId))
@@ -1297,13 +1706,107 @@ export const _prepareResumeRun = internalMutation({
     if (run.status === "completed") {
       return { resumable: false as const, reason: "already_completed" };
     }
+    const now = Date.now();
     if (run.status === "killed") {
+      if (run.needsReconciliation && reconciledChunkResolution) {
+        const targetChunk = await findActiveReconcilableChunk(ctx, runId);
+        const binding = verifyReconciliationTarget(
+          targetChunk,
+          expectedChunkIndex,
+          expectedIdempotencyKey,
+          false,
+        );
+        if (!binding.ok) {
+          return { resumable: false as const, reason: binding.reason };
+        }
+        const { reconciledSentCount, reconciledChunksProcessed } = targetChunk
+          ? await reconcileFailedChunk(
+              ctx,
+              run,
+              targetChunk,
+              reconciledChunkResolution,
+              now,
+              { keepKilled: true, scrubbedAcceptedCount },
+            )
+          : { reconciledSentCount: 0, reconciledChunksProcessed: 0 };
+        await ctx.db.patch(run._id, {
+          needsReconciliation: undefined,
+          lastError: undefined,
+          sentCount: run.sentCount + reconciledSentCount,
+          chunksProcessed: run.chunksProcessed + reconciledChunksProcessed,
+          updatedAt: now,
+        });
+        return {
+          resumable: false as const,
+          reason: `killed_reconciled:${run.killGateReason ?? "kill_gate_tripped"}`,
+        };
+      }
       return {
         resumable: false as const,
         reason: `killed:${run.killGateReason ?? "kill_gate_tripped"}`,
       };
     }
-    const now = Date.now();
+    if (
+      run.status === "sending" &&
+      run.activeLeaseExpiresAt !== undefined &&
+      run.activeLeaseExpiresAt > now
+    ) {
+      return { resumable: false as const, reason: "already_sending" };
+    }
+    if (settleOnly) {
+      if (!reconciledChunkResolution) {
+        return {
+          resumable: false as const,
+          reason: "settle_requires_reconciled_chunk_resolution",
+        };
+      }
+      const targetChunk = await findActiveReconcilableChunk(ctx, runId);
+      const binding = verifyReconciliationTarget(
+        targetChunk,
+        expectedChunkIndex,
+        expectedIdempotencyKey,
+        true,
+      );
+      if (!binding.ok) {
+        return { resumable: false as const, reason: binding.reason };
+      }
+      const { reconciledSentCount, reconciledChunksProcessed } = targetChunk
+        ? await reconcileFailedChunk(
+            ctx,
+            run,
+            targetChunk,
+            reconciledChunkResolution,
+            now,
+            { keepKilled: true, scrubbedAcceptedCount },
+          )
+        : { reconciledSentCount: 0, reconciledChunksProcessed: 0 };
+      if (!targetChunk) {
+        const pendingChunk = await ctx.db
+          .query("batchBroadcastChunks")
+          .withIndex("by_runId_status", (q) => q.eq("runId", runId).eq("status", "pending"))
+          .first();
+        if (pendingChunk && pendingChunk.dispatchedAt === undefined) {
+          await ctx.db.patch(pendingChunk._id, {
+            status: "failed",
+            recipients: [],
+            completedAt: now,
+          });
+        }
+      }
+      await ctx.db.patch(run._id, {
+        status: "stopped",
+        stopRequested: true,
+        stopReason: "operator_settled",
+        needsReconciliation: undefined,
+        lastError: undefined,
+        sentCount: run.sentCount + reconciledSentCount,
+        chunksProcessed: run.chunksProcessed + reconciledChunksProcessed,
+        activeLeaseId: undefined,
+        activeLeaseExpiresAt: undefined,
+        updatedAt: now,
+      });
+      return { resumable: false as const, reason: "settled_stopped" };
+    }
     if (run.needsReconciliation && !reconciledChunkResolution) {
       return {
         resumable: false as const,
@@ -1339,7 +1842,7 @@ export const _prepareResumeRun = internalMutation({
       }
     }
     if (!run.needsReconciliation) {
-      for (const peerStatus of ["failed", "stopped"] as const) {
+      for (const peerStatus of ["failed", "stopped", "killed"] as const) {
         const peerRuns = await ctx.db
           .query("batchBroadcastRuns")
           .withIndex("by_campaign_status", (q) =>
@@ -1357,144 +1860,30 @@ export const _prepareResumeRun = internalMutation({
         }
       }
     }
-    if (
-      run.status === "sending" &&
-      run.activeLeaseExpiresAt !== undefined &&
-      run.activeLeaseExpiresAt > now
-    ) {
-      return { resumable: false as const, reason: "already_sending" };
-    }
     let reconciledSentCount = 0;
     let reconciledChunksProcessed = 0;
-    if (run.needsReconciliation) {
-      const failedChunk = await ctx.db
-        .query("batchBroadcastChunks")
-        .withIndex("by_runId_status", (q) => q.eq("runId", runId).eq("status", "failed"))
-        .first();
-      if (failedChunk) {
-        if (reconciledChunkResolution === "already_sent") {
-          reconciledSentCount = failedChunk.recipients.length;
-          reconciledChunksProcessed = 1;
-          for (const recipient of failedChunk.recipients) {
-            if (
-              await isRecipientAccountDeleting(
-                ctx,
-                recipient.targetType,
-                recipient.targetId,
-                recipient.normalizedEmail,
-              )
-            ) {
-              continue;
-            }
-            await ensureCampaignStamp(ctx, run, recipient, now);
-          }
-          await ctx.db.patch(failedChunk._id, {
-            status: failedChunk.rejectedCount > 0 ? "partial" : "sent",
-            sentCount: failedChunk.sentCount + reconciledSentCount,
-            recipients: [],
-            failedIdempotencyKey: undefined,
-            completedAt: now,
-          });
-        } else if (reconciledChunkResolution === "not_sent") {
-          const nextRecheckSeq = (failedChunk.recheckSeq ?? 0) + 1;
-          const baseKey = buildChunkIdempotencyKey(runId, failedChunk.chunkIndex);
-          await ctx.db.patch(failedChunk._id, {
-            status: "pending",
-            idempotencyKey: `${baseKey}:r${nextRecheckSeq}`,
-            recheckSeq: nextRecheckSeq,
-            dispatchedAt: undefined,
-            payloadHash: undefined,
-            failedIdempotencyKey: undefined,
-            scrubbedAfterDispatch: undefined,
-            completedAt: undefined,
-          });
-        } else if (
-          reconciledChunkResolution &&
-          typeof reconciledChunkResolution === "object"
-        ) {
-          const sentSet = new Set(
-            reconciledChunkResolution.sentEmails
-              .map((e) => e.trim().toLowerCase())
-              .filter(Boolean),
-          );
-          const notSentSet = new Set(
-            reconciledChunkResolution.notSentEmails
-              .map((e) => e.trim().toLowerCase())
-              .filter(Boolean),
-          );
-          for (const email of sentSet) {
-            if (notSentSet.has(email)) {
-              throw new Error(
-                `[batchRunner] reconciledChunkResolution lists ${maskEmailForLog(email)} in both sentEmails and notSentEmails`,
-              );
-            }
-          }
-          const chunkEmails = new Set(failedChunk.recipients.map((r) => r.normalizedEmail));
-          for (const email of [...sentSet, ...notSentSet]) {
-            if (!chunkEmails.has(email)) {
-              throw new Error(
-                `[batchRunner] reconciledChunkResolution contains recipient ${maskEmailForLog(email)} not present in failed chunk ${failedChunk.chunkIndex}`,
-              );
-            }
-          }
-          const sentRecipients: CandidateRecipient[] = [];
-          const notSentRecipients: CandidateRecipient[] = [];
-          let missingCount = 0;
-          for (const recipient of failedChunk.recipients) {
-            if (sentSet.has(recipient.normalizedEmail)) {
-              sentRecipients.push(recipient);
-            } else if (notSentSet.has(recipient.normalizedEmail)) {
-              notSentRecipients.push(recipient);
-            } else {
-              missingCount++;
-            }
-          }
-          if (missingCount > 0) {
-            throw new Error(
-              `[batchRunner] reconciledChunkResolution must account for all ${failedChunk.recipients.length} recipients in failed chunk ${failedChunk.chunkIndex} (${missingCount} missing)`,
-            );
-          }
-
-          reconciledSentCount = sentRecipients.length;
-          for (const recipient of sentRecipients) {
-            if (
-              await isRecipientAccountDeleting(
-                ctx,
-                recipient.targetType,
-                recipient.targetId,
-                recipient.normalizedEmail,
-              )
-            ) {
-              continue;
-            }
-            await ensureCampaignStamp(ctx, run, recipient, now);
-          }
-          if (notSentRecipients.length === 0) {
-            reconciledChunksProcessed = 1;
-            await ctx.db.patch(failedChunk._id, {
-              status: failedChunk.rejectedCount > 0 ? "partial" : "sent",
-              sentCount: failedChunk.sentCount + reconciledSentCount,
-              recipients: [],
-              failedIdempotencyKey: undefined,
-              completedAt: now,
-            });
-          } else {
-            const nextRecheckSeq = (failedChunk.recheckSeq ?? 0) + 1;
-            const baseKey = buildChunkIdempotencyKey(runId, failedChunk.chunkIndex);
-            await ctx.db.patch(failedChunk._id, {
-              status: "pending",
-              recipients: notSentRecipients,
-              sentCount: failedChunk.sentCount + reconciledSentCount,
-              idempotencyKey: `${baseKey}:r${nextRecheckSeq}`,
-              recheckSeq: nextRecheckSeq,
-              dispatchedAt: undefined,
-              payloadHash: undefined,
-              failedIdempotencyKey: undefined,
-              scrubbedAfterDispatch: undefined,
-              completedAt: undefined,
-            });
-          }
-        }
+    if (reconciledChunkResolution) {
+      const targetChunk = await findActiveReconcilableChunk(ctx, runId);
+      const binding = verifyReconciliationTarget(
+        targetChunk,
+        expectedChunkIndex,
+        expectedIdempotencyKey,
+        false,
+      );
+      if (!binding.ok) {
+        return { resumable: false as const, reason: binding.reason };
+      }
+      if (targetChunk) {
+        const reconciled = await reconcileFailedChunk(
+          ctx,
+          run,
+          targetChunk,
+          reconciledChunkResolution,
+          now,
+          { keepKilled: false, scrubbedAcceptedCount },
+        );
+        reconciledSentCount = reconciled.reconciledSentCount;
+        reconciledChunksProcessed = reconciled.reconciledChunksProcessed;
       }
     }
     await ctx.db.patch(run._id, {
@@ -1550,10 +1939,7 @@ export const getBatchBroadcastStatus = internalQuery({
         .query("batchBroadcastChunks")
         .withIndex("by_runId_status", (q) => q.eq("runId", runId).eq("status", "pending"))
         .first(),
-      ctx.db
-        .query("batchBroadcastChunks")
-        .withIndex("by_runId_status", (q) => q.eq("runId", runId).eq("status", "failed"))
-        .first(),
+      findActiveFailedChunk(ctx, runId),
     ]);
     return {
       runId: run.runId,
@@ -1575,6 +1961,7 @@ export const getBatchBroadcastStatus = internalQuery({
       nextChunkIndex: run.nextChunkIndex,
       sourceExhausted: run.sourceExhausted,
       pendingChunkIndex: pendingChunk?.chunkIndex ?? null,
+      pendingChunkIdempotencyKey: pendingChunk?.idempotencyKey ?? null,
       hasPendingDispatchedChunk: pendingChunk?.dispatchedAt !== undefined,
       needsReconciliation: run.needsReconciliation === true,
       failedChunk: failedChunk
@@ -1591,18 +1978,14 @@ export const getBatchBroadcastStatus = internalQuery({
   },
 });
 
-async function checkMidWaveKillGate(
-  ctx: ActionCtx,
+function evaluateKillGateRates(
+  stats: { delivered: number; bounced: number; complained: number },
   args: {
-    waveId: string;
     sentCount: number;
     bounceKillThreshold: number;
     complaintKillThreshold: number;
   },
-): Promise<{ tripped: false } | { tripped: true; reason: string }> {
-  const stats = await ctx.runAction(internal.broadcast.metrics.getKillGateStats, {
-    broadcastId: args.waveId,
-  });
+): { tripped: false } | { tripped: true; reason: string } {
   // Always bound the denominator by max(delivered, sentCount, eventCount) so early
   // bounce/complaint webhooks arriving while most email.delivered webhooks are still
   // in flight cannot falsely kill a healthy wave, while true high-bounce/all-bounce
@@ -1628,6 +2011,46 @@ async function checkMidWaveKillGate(
     };
   }
   return { tripped: false };
+}
+
+async function checkMidWaveKillGate(
+  ctx: ActionCtx,
+  args: {
+    waveId: string;
+    sentCount: number;
+    unrecordedDispatchedCount?: number;
+    bounceKillThreshold: number;
+    complaintKillThreshold: number;
+  },
+): Promise<
+  | { outcome: "pass" }
+  | { outcome: "kill"; reason: string }
+  | { outcome: "reconcile"; reason: string }
+> {
+  const stats = await ctx.runAction(internal.broadcast.metrics.getKillGateStats, {
+    broadcastId: batchWaveMetricId(args.waveId),
+  });
+  const confirmed = evaluateKillGateRates(stats, args);
+  if (!confirmed.tripped) {
+    return { outcome: "pass" };
+  }
+  const unrecorded = args.unrecordedDispatchedCount ?? 0;
+  if (unrecorded > 0) {
+    // When an unrecorded dispatched chunk is pending, only kill immediately if the
+    // threshold is STILL exceeded even assuming Resend accepted every recipient in
+    // that chunk. If the unrecorded chunk's outcome decides the gate, halt for
+    // operator reconciliation without falsely killing a healthy wave OR marking
+    // the checkpoint passed.
+    const inclusive = evaluateKillGateRates(stats, {
+      ...args,
+      sentCount: args.sentCount + unrecorded,
+    });
+    if (!inclusive.tripped) {
+      return { outcome: "reconcile", reason: confirmed.reason };
+    }
+    return { outcome: "kill", reason: inclusive.reason };
+  }
+  return { outcome: "kill", reason: confirmed.reason };
 }
 
 async function buildBatchMessages(args: {
@@ -1684,21 +2107,43 @@ async function runChunkLoop(
   let chunksSentThisInvocation = 0;
   let pacer: BatchPacer | null = null;
   let transport: BroadcastBatchTransport | null = null;
-  let lastKillGateCheckAt: number | null = null;
   let lastCheckedMilestone = 0;
-  const killGateMinIntervalMs =
-    testKillGateMinIntervalMs ?? DEFAULT_KILL_GATE_MIN_INTERVAL_MS;
+  const invocationBudgetMs = testInvocationBudgetMs ?? DEFAULT_INVOCATION_BUDGET_MS;
+  const invocationStartedAt = Date.now();
   const maxSteps = maxChunksPerInvocation * 10;
+  let continuationDelayMs = 0;
 
   for (
     let step = 0;
     step < maxSteps && chunksSentThisInvocation < maxChunksPerInvocation;
     step++
   ) {
-    const next = await ctx.runMutation(
-      internal.broadcast.batchRunner._prepareOrLoadNextChunk,
-      { runId, leaseId },
-    );
+    const loopNow = Date.now();
+    const elapsedMs = loopNow - invocationStartedAt;
+    if (chunksSentThisInvocation > 0) {
+      const waitNeededMs =
+        pacer && pacer.nextAllowedAt !== null ? Math.max(0, pacer.nextAllowedAt - loopNow) : 0;
+      if (elapsedMs + waitNeededMs >= invocationBudgetMs) {
+        continuationDelayMs = Math.min(waitNeededMs, Math.floor(LEASE_TTL_MS / 2));
+        break;
+      }
+    }
+
+    let next;
+    try {
+      next = await ctx.runMutation(
+        internal.broadcast.batchRunner._prepareOrLoadNextChunk,
+        { runId, leaseId },
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await ctx.runMutation(internal.broadcast.batchRunner._markRunFailed, {
+        runId,
+        leaseId,
+        error: `prepare_chunk_failed: ${message}`,
+      });
+      throw err;
+    }
 
     if (next.action === "missing") {
       return { status: "missing", chunksSentThisInvocation, scheduledContinuation: false };
@@ -1728,27 +2173,35 @@ async function runChunkLoop(
       ...(testPacingSleep ? { sleep: testPacingSleep } : {}),
     });
 
+    if (pacer.nextAllowedAt !== null) {
+      const preWaitNow = Date.now();
+      const waitNeededMs = Math.max(0, pacer.nextAllowedAt - preWaitNow);
+      if (waitNeededMs > 0 && preWaitNow - invocationStartedAt + waitNeededMs >= invocationBudgetMs) {
+        continuationDelayMs = Math.min(waitNeededMs, Math.floor(LEASE_TTL_MS / 2));
+        break;
+      }
+    }
+
     try {
       // Catch up any overdue kill-gate milestone before sending the next chunk
-      // (e.g., after reconciling a failed chunk as already_sent, resuming after a
-      // stop on a checkpoint chunk, or after an earlier kill-gate check was throttled).
+      // (e.g., after reconciling a failed chunk as already_sent or resuming after a
+      // stop on a checkpoint chunk). When the next chunk was already dispatched before
+      // a crash, check both the confirmed sentCount and the inclusive count so we
+      // neither falsely kill a healthy wave nor mark the checkpoint passed if Resend
+      // rejected that chunk.
       const preSendDue = latestDueKillGateMilestone(
         runSnapshot.chunksProcessed,
         runSnapshot.killGateCheckIntervalChunks,
       );
-      const preSendNow = Date.now();
-      if (
-        preSendDue > lastCheckedMilestone &&
-        (lastKillGateCheckAt === null || preSendNow - lastKillGateCheckAt >= killGateMinIntervalMs)
-      ) {
-        lastKillGateCheckAt = preSendNow;
+      if (preSendDue > lastCheckedMilestone) {
         const gate = await checkMidWaveKillGate(ctx, {
           waveId: runSnapshot.waveId,
           sentCount: runSnapshot.sentCount,
+          unrecordedDispatchedCount: next.wasAlreadyDispatched ? next.recipients.length : 0,
           bounceKillThreshold: runSnapshot.bounceKillThreshold,
           complaintKillThreshold: runSnapshot.complaintKillThreshold,
         });
-        if (gate.tripped) {
+        if (gate.outcome === "kill") {
           const killed = await ctx.runMutation(
             internal.broadcast.batchRunner._markRunKilled,
             { runId, leaseId, reason: gate.reason },
@@ -1758,6 +2211,24 @@ async function runChunkLoop(
           }
           console.warn(`[batchRunner] run=${runId} halted by mid-wave kill gate: ${gate.reason}`);
           return { status: "killed", chunksSentThisInvocation, scheduledContinuation: false };
+        }
+        if (gate.outcome === "reconcile") {
+          const failed = await ctx.runMutation(
+            internal.broadcast.batchRunner._markRunFailed,
+            {
+              runId,
+              leaseId,
+              error: `ambiguous_kill_gate_with_dispatched_chunk: ${gate.reason}; reconcile chunk ${next.chunkIndex} in Resend so the kill gate can evaluate the exact accepted count`,
+              reconcileChunkDocId: next.chunkDocId,
+            },
+          );
+          if (!failed.ok) {
+            return { status: "lease_lost", chunksSentThisInvocation, scheduledContinuation: false };
+          }
+          console.warn(
+            `[batchRunner] run=${runId} halted for reconciliation before kill-gate checkpoint: ${gate.reason}`,
+          );
+          return { status: "failed", chunksSentThisInvocation, scheduledContinuation: false };
         }
         const recorded = await ctx.runMutation(
           internal.broadcast.batchRunner._recordKillGateChecked,
@@ -1802,6 +2273,12 @@ async function runChunkLoop(
         baseIdempotencyKey: next.idempotencyKey,
         pacer,
         stillWanted: (slice) => {
+          if (
+            next.dispatchedAt !== undefined &&
+            Date.now() - next.dispatchedAt >= RESEND_IDEMPOTENCY_REPLAY_CUTOFF_MS
+          ) {
+            return Promise.resolve("recipients_changed" as const);
+          }
           const sliceRecipients = slice
             .map((msg) => recipientByEmail.get(msg.to))
             .filter((r): r is CandidateRecipient => r !== undefined);
@@ -1860,6 +2337,7 @@ async function runChunkLoop(
           sentEmails: result.sent.map((entry) => entry.email),
           rejectedEmails: result.rejected.map((entry) => entry.email),
           withdrawn: result.withdrawn,
+          wasReplay: next.wasAlreadyDispatched,
           ...(result.withdrawalReason ? { withdrawalReason: result.withdrawalReason } : {}),
           ...(pacer.nextAllowedAt !== null ? { nextAllowedSendAt: pacer.nextAllowedAt } : {}),
         },
@@ -1870,6 +2348,9 @@ async function runChunkLoop(
       }
       if (completion.outcome === "circuit_breaker") {
         console.warn(`[batchRunner] run=${runId} halted by rejection circuit breaker: ${completion.reason}`);
+        return { status: "failed", chunksSentThisInvocation, scheduledContinuation: false };
+      }
+      if (completion.outcome === "failed") {
         return { status: "failed", chunksSentThisInvocation, scheduledContinuation: false };
       }
       if (completion.outcome === "continue") {
@@ -1886,27 +2367,23 @@ async function runChunkLoop(
       chunksSentThisInvocation++;
 
       // Evaluate mid-wave kill gate AFTER completing the chunk and BEFORE allocating the
-      // next pending chunk so a kill leaves zero orphaned pending chunk PII, and throttle
-      // repeated checks by wall-clock interval while inside try/catch so errors release the lease.
-      const now = Date.now();
+      // next pending chunk so a kill leaves zero orphaned pending chunk PII, inside
+      // try/catch so errors release the lease cleanly.
       const postSendDue = latestDueKillGateMilestone(
         completion.chunksProcessed,
         runSnapshot.killGateCheckIntervalChunks,
       );
       const shouldCheckKillGate =
-        completion.hasMoreWork &&
-        postSendDue > lastCheckedMilestone &&
-        (lastKillGateCheckAt === null || now - lastKillGateCheckAt >= killGateMinIntervalMs);
+        completion.hasMoreWork && postSendDue > lastCheckedMilestone;
 
       if (shouldCheckKillGate) {
-        lastKillGateCheckAt = now;
         const gate = await checkMidWaveKillGate(ctx, {
           waveId: runSnapshot.waveId,
           sentCount: completion.sentCount,
           bounceKillThreshold: runSnapshot.bounceKillThreshold,
           complaintKillThreshold: runSnapshot.complaintKillThreshold,
         });
-        if (gate.tripped) {
+        if (gate.outcome === "kill") {
           const killed = await ctx.runMutation(
             internal.broadcast.batchRunner._markRunKilled,
             {
@@ -1971,7 +2448,7 @@ async function runChunkLoop(
   // More work may remain; schedule continuation cleanly within Convex action budget.
   try {
     await ctx.scheduler.runAfter(
-      0,
+      continuationDelayMs,
       internal.broadcast.batchRunner.processBatchWaveChunks,
       {
         runId,
@@ -2021,7 +2498,7 @@ export const startBatchBroadcast = internalAction({
     subject: v.string(),
     htmlTemplate: v.string(),
     textTemplate: v.string(),
-    physicalAddress: v.string(),
+    physicalAddress: v.optional(v.string()),
     from: v.optional(v.string()),
     replyTo: v.optional(v.string()),
     chunkSize: v.optional(v.number()),
@@ -2034,11 +2511,12 @@ export const startBatchBroadcast = internalAction({
     dryRun: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
+    const physicalAddress = (args.physicalAddress ?? DEFAULT_BROADCAST_PHYSICAL_ADDRESS).trim();
     validateTemplatesAndAddress({
       subject: args.subject,
       htmlTemplate: args.htmlTemplate,
       textTemplate: args.textTemplate,
-      physicalAddress: args.physicalAddress,
+      physicalAddress,
     });
 
     const dryRun = args.dryRun ?? true;
@@ -2048,13 +2526,25 @@ export const startBatchBroadcast = internalAction({
       Math.max(1, Math.floor(args.chunkSize ?? RESEND_BATCH_MAX_SIZE)),
       RESEND_BATCH_MAX_SIZE,
     );
-    const pacingMs = Math.max(args.pacingMs ?? DEFAULT_BATCH_PACING_MS, MIN_BATCH_PACING_MS);
+    const requestedPacingMs = args.pacingMs ?? DEFAULT_BATCH_PACING_MS;
+    if (!Number.isFinite(requestedPacingMs)) {
+      throw new Error(
+        `[batchRunner] invalid_pacing_ms: pacingMs must be a finite number (received ${requestedPacingMs})`,
+      );
+    }
+    const pacingMs = Math.max(requestedPacingMs, MIN_BATCH_PACING_MS);
     const killGateCheckIntervalChunks = Math.max(
       1,
       Math.floor(args.killGateCheckIntervalChunks ?? DEFAULT_KILL_GATE_INTERVAL_CHUNKS),
     );
-    const bounceKillThreshold = args.bounceKillThreshold ?? DEFAULT_BOUNCE_KILL_THRESHOLD;
-    const complaintKillThreshold = args.complaintKillThreshold ?? DEFAULT_COMPLAINT_KILL_THRESHOLD;
+    const bounceKillThreshold = validateKillGateThreshold(
+      "bounceKillThreshold",
+      args.bounceKillThreshold ?? DEFAULT_BOUNCE_KILL_THRESHOLD,
+    );
+    const complaintKillThreshold = validateKillGateThreshold(
+      "complaintKillThreshold",
+      args.complaintKillThreshold ?? DEFAULT_COMPLAINT_KILL_THRESHOLD,
+    );
     const canonicalCampaignId = sanitizeResendTagValue(args.campaignId);
     const canonicalWaveId = sanitizeResendTagValue(args.waveId);
     const sampleTags = [
@@ -2072,41 +2562,42 @@ export const startBatchBroadcast = internalAction({
       const seen = new Set<string>();
 
       for (let guard = 0; guard < 10_000; guard++) {
-        const remainingCap =
-          args.maxRecipients !== undefined
-            ? Math.max(0, args.maxRecipients - eligibleCount)
-            : undefined;
-        if (remainingCap !== undefined && remainingCap === 0) break;
+        if (args.maxRecipients !== undefined && eligibleCount >= args.maxRecipients) {
+          break;
+        }
 
         const page: {
-          eligible: number;
-          skippedInvalid: number;
-          skippedSuppressed: number;
-          skippedDeleting: number;
-          skippedDuplicate: number;
-          seenEmails: string[];
+          outcomes: Array<
+            | { status: "invalid" | "duplicate" | "suppressed" | "deleting" }
+            | { status: "eligible"; email: string }
+          >;
           isDone: boolean;
           continueCursor: string;
         } = await ctx.runQuery(internal.broadcast.batchRunner._scanDryRunPage, {
           campaignId: canonicalCampaignId,
           source: args.source,
           cursor,
-          remainingCap,
         });
 
-        skippedInvalidCount += page.skippedInvalid;
-        skippedSuppressedCount += page.skippedSuppressed;
-        skippedDeletingCount += page.skippedDeleting;
-        skippedDuplicateCount += page.skippedDuplicate;
-        for (const email of page.seenEmails) {
+        for (const outcome of page.outcomes) {
           if (args.maxRecipients !== undefined && eligibleCount >= args.maxRecipients) {
             break;
           }
-          if (seen.has(email)) {
+          if (outcome.status === "invalid") {
+            skippedInvalidCount++;
+          } else if (outcome.status === "duplicate") {
             skippedDuplicateCount++;
-          } else {
-            seen.add(email);
-            eligibleCount++;
+          } else if (outcome.status === "suppressed") {
+            skippedSuppressedCount++;
+          } else if (outcome.status === "deleting") {
+            skippedDeletingCount++;
+          } else if (outcome.status === "eligible") {
+            if (seen.has(outcome.email)) {
+              skippedDuplicateCount++;
+            } else {
+              seen.add(outcome.email);
+              eligibleCount++;
+            }
           }
         }
         if (
@@ -2150,7 +2641,7 @@ export const startBatchBroadcast = internalAction({
       subject: args.subject,
       htmlTemplate: args.htmlTemplate,
       textTemplate: args.textTemplate,
-      physicalAddress: args.physicalAddress,
+      physicalAddress,
       chunkSize,
       pacingMs,
       killGateCheckIntervalChunks,
@@ -2200,6 +2691,7 @@ export type BatchStatusSnapshot = {
   nextChunkIndex: number;
   sourceExhausted: boolean;
   pendingChunkIndex: number | null;
+  pendingChunkIdempotencyKey: string | null;
   hasPendingDispatchedChunk: boolean;
   needsReconciliation: boolean;
   failedChunk: {
@@ -2236,6 +2728,10 @@ export const resumeBatchBroadcast = internalAction({
     dryRun: v.optional(v.boolean()),
     maxChunksPerInvocation: v.optional(v.number()),
     reconciledChunkResolution: v.optional(reconciledChunkResolutionValidator),
+    expectedChunkIndex: v.optional(v.number()),
+    expectedIdempotencyKey: v.optional(v.string()),
+    scrubbedAcceptedCount: v.optional(v.number()),
+    settleOnly: v.optional(v.boolean()),
   },
   handler: async (ctx, args): Promise<ResumeBatchBroadcastResult> => {
     const dryRun = args.dryRun ?? true;
@@ -2258,12 +2754,16 @@ export const resumeBatchBroadcast = internalAction({
         runId: args.runId,
         leaseId,
         reconciledChunkResolution: args.reconciledChunkResolution,
+        expectedChunkIndex: args.expectedChunkIndex,
+        expectedIdempotencyKey: args.expectedIdempotencyKey,
+        scrubbedAcceptedCount: args.scrubbedAcceptedCount,
+        settleOnly: args.settleOnly,
       });
     if (!prep.resumable) {
       return {
         dryRun: false as const,
         runId: args.runId,
-        status: status.status,
+        status: prep.reason === "settled_stopped" ? "stopped" : status.status,
         resumed: false,
         reason: prep.reason,
       };

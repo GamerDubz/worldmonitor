@@ -54,6 +54,24 @@ describe("resolveBroadcastFrom", () => {
     expect(resolveBroadcastFrom("Custom <custom@mail.worldmonitor.app>")).toBe(
       "Custom <custom@mail.worldmonitor.app>",
     );
+    expect(resolveBroadcastFrom("updates@mail.worldmonitor.app")).toBe(
+      "updates@mail.worldmonitor.app",
+    );
+  });
+
+  test("rejects sender overrides or env values outside the marketing subdomain", () => {
+    vi.stubEnv(BROADCAST_FROM_ENV, "");
+    expect(() => resolveBroadcastFrom("WorldMonitor <noreply@worldmonitor.app>")).toThrow(
+      /invalid_broadcast_from_domain/,
+    );
+    expect(() => resolveBroadcastFrom("WorldMonitor <news@evil-mail.worldmonitor.app>")).toThrow(
+      /invalid_broadcast_from_domain/,
+    );
+    expect(() => resolveBroadcastFrom("Spoof <a@mail.worldmonitor.app> <b@evil.com>")).toThrow(
+      /invalid_broadcast_from_domain/,
+    );
+    vi.stubEnv(BROADCAST_FROM_ENV, "WorldMonitor <noreply@worldmonitor.app>");
+    expect(() => resolveBroadcastFrom()).toThrow(/invalid_broadcast_from_domain/);
   });
 });
 
@@ -63,6 +81,25 @@ describe("validateBroadcastEmail", () => {
       ok: true,
       normalizedEmail: "alice.smith+wm@company.io",
     });
+  });
+
+  test("enforces RFC 5321 254-octet bare mailbox length limit", () => {
+    const local64 = "a".repeat(64);
+    const label63 = "b".repeat(63);
+    // 64 + 1 (@) + 63 + 1 + 63 + 1 + 63 + 1 + 2 = 259 chars -> must be rejected
+    const tooLong259 = `${local64}@${label63}.${label63}.${label63}.io`;
+    expect(tooLong259.length).toBe(259);
+    expect(validateBroadcastEmail(tooLong259)).toEqual({ ok: false, reason: "malformed" });
+
+    // 64 + 1 + 63 + 1 + 63 + 1 + 59 + 1 + 2 = 255 chars -> must be rejected
+    const tooLong255 = `${local64}@${label63}.${label63}.${"c".repeat(59)}.io`;
+    expect(tooLong255.length).toBe(255);
+    expect(validateBroadcastEmail(tooLong255)).toEqual({ ok: false, reason: "malformed" });
+
+    // 64 + 1 + 63 + 1 + 63 + 1 + 58 + 1 + 2 = 254 chars -> must be accepted
+    const exact254 = `${local64}@${label63}.${label63}.${"c".repeat(58)}.io`;
+    expect(exact254.length).toBe(254);
+    expect(validateBroadcastEmail(exact254)).toEqual({ ok: true, normalizedEmail: exact254 });
   });
 
   test("rejects empty, malformed, and reserved test domains", () => {
@@ -149,13 +186,19 @@ describe("ResendBatchTransport", () => {
   });
 
   test("rejects batches larger than 100 emails", async () => {
-    const transport = new ResendBatchTransport({ apiKey: "re_test_key" });
+    const fetchSpy = vi.fn<typeof fetch>();
+    const transport = new ResendBatchTransport({
+      apiKey: "re_test_key",
+      defaultFrom: DEFAULT_BROADCAST_FROM,
+      fetchImpl: fetchSpy,
+    });
     const tooMany = Array.from({ length: RESEND_BATCH_MAX_SIZE + 1 }, (_, i) =>
       makeMessage(`u${i}@acme.io`),
     );
     await expect(
       transport.sendBatch(tooMany, { idempotencyKey: "wm-batch:run_1:0" }),
     ).rejects.toThrow(/exceeds max 100/);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   test("retries transient HTTP 429 via fetchResendWithRateLimitRetry", async () => {
@@ -381,6 +424,107 @@ describe("sendChunkWithBisect", () => {
     expect(result.withdrawn).toBe(true);
     expect(result.withdrawalReason).toBe("recipients_changed");
   });
+
+  test("anchors pacer spacing to actual POST start after a slow onBeforeFirstSend claim", async () => {
+    let clock = 0;
+    const postStarts: number[] = [];
+    const pacer = new BatchPacer({
+      pacingMs: MIN_BATCH_PACING_MS,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+    });
+    const transport: BroadcastBatchTransport = {
+      name: "post-start-clock-mock",
+      maxBatchSize: 100,
+      async sendBatch(messages) {
+        postStarts.push(clock);
+        return { status: "sent", ids: messages.map((_, i) => `ok_${i}`) };
+      },
+    };
+
+    // Chunk 1 has a slow 320ms dispatch claim; chunks 2..4 have fast 0ms claims.
+    for (let i = 0; i < 4; i++) {
+      await sendChunkWithBisect({
+        transport,
+        messages: [makeMessage(`u${i}@acme.io`)],
+        baseIdempotencyKey: `wm-batch:pace:${i}`,
+        pacer,
+        onBeforeFirstSend: async () => {
+          if (i === 0) clock += 320;
+          return "active";
+        },
+      });
+    }
+
+    expect(postStarts).toEqual([
+      320,
+      320 + MIN_BATCH_PACING_MS,
+      320 + 2 * MIN_BATCH_PACING_MS,
+      320 + 3 * MIN_BATCH_PACING_MS,
+    ]);
+    // 4th POST must start strictly > 1000ms after the 1st POST (>= 3 * 334 = 1002ms).
+    expect(postStarts[3]! - postStarts[0]!).toBeGreaterThanOrEqual(3 * MIN_BATCH_PACING_MS);
+  });
+
+  test("records fetch start immediately before fetchImpl even after a slow post-wait stillWanted on 429 retry", async () => {
+    const restore = setResendRetrySleepForTests(async () => undefined);
+    try {
+      let clock = 0;
+      const fetchStarts: number[] = [];
+      const pacer = new BatchPacer({
+        pacingMs: MIN_BATCH_PACING_MS,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+      });
+      let attempt = 0;
+      const transport = new ResendBatchTransport({
+        apiKey: "re_test_key",
+        fetchImpl: (async () => {
+          fetchStarts.push(clock);
+          attempt++;
+          if (attempt === 1) {
+            return new Response("rate limited", {
+              status: 429,
+              headers: { "retry-after": "1" },
+            });
+          }
+          return new Response(JSON.stringify({ data: [{ id: "em_ok" }] }), { status: 200 });
+        }) as typeof fetch,
+      });
+
+      let checks = 0;
+      await sendChunkWithBisect({
+        transport,
+        messages: [makeMessage("retry@acme.io")],
+        baseIdempotencyKey: "wm-batch:fetch-pace:0",
+        pacer,
+        stillWanted: async () => {
+          checks++;
+          // Simulate a slow stillWanted check right after the retry pacer wait.
+          if (checks === 3) clock += 320;
+          return "active";
+        },
+      });
+      // Immediately send a second chunk and verify its fetch starts >= MIN_BATCH_PACING_MS
+      // after the retry fetch actually started (not after the earlier waitTurn).
+      await sendChunkWithBisect({
+        transport,
+        messages: [makeMessage("next@acme.io")],
+        baseIdempotencyKey: "wm-batch:fetch-pace:1",
+        pacer,
+      });
+
+      expect(fetchStarts).toHaveLength(3);
+      expect(fetchStarts[1]! - fetchStarts[0]!).toBeGreaterThanOrEqual(MIN_BATCH_PACING_MS);
+      expect(fetchStarts[2]! - fetchStarts[1]!).toBeGreaterThanOrEqual(MIN_BATCH_PACING_MS);
+    } finally {
+      restore();
+    }
+  });
 });
 
 describe("isRecipientValidationError", () => {
@@ -553,5 +697,23 @@ describe("ResendBatchTransport error, withdrawal, and pacing hooks", () => {
       DEFAULT_BROADCAST_REPLY_TO,
     );
     expect(h1).not.toBe(h2);
+  });
+
+  test("isRecipientValidationError requires a word boundary after 'to' so unrelated phrases like 'Invalid token' do not bisect", () => {
+    expect(isRecipientValidationError('{"message":"Invalid token"}')).toBe(false);
+    expect(isRecipientValidationError("Invalid topic header")).toBe(false);
+    expect(isRecipientValidationError("Invalid `to` field")).toBe(true);
+    expect(isRecipientValidationError("Invalid to field")).toBe(true);
+    expect(isRecipientValidationError("Invalid to[0] address")).toBe(true);
+  });
+
+  test("BatchPacer rejects non-finite pacingMs values like NaN or Infinity", () => {
+    expect(() => new BatchPacer({ pacingMs: Number.NaN })).toThrow(/invalid_pacing_ms/);
+    expect(() => new BatchPacer({ pacingMs: Number.POSITIVE_INFINITY })).toThrow(
+      /invalid_pacing_ms/,
+    );
+    expect(() => new BatchPacer({ pacingMs: Number.NEGATIVE_INFINITY })).toThrow(
+      /invalid_pacing_ms/,
+    );
   });
 });
